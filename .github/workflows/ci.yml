@@ -26,8 +26,14 @@ jobs:
       - name: Lint with Ruff
         run: ruff check .
 
-      - name: Run Unit Tests
+      - name: Run Unit Tests (API skeleton)
         run: pytest -v
+
+      - name: Run domain tests with coverage gate (NFR-6, >= 70%)
+        working-directory: modules/moamen/payments
+        run: |
+          coverage run -m unittest discover -s . -t . -p "test_*.py" -v
+          coverage report
 
       - name: Build Docker image
         run: docker build -t paylink-api:phase1 .
