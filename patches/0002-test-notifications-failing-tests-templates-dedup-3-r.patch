@@ -1,0 +1,324 @@
+From 090554fc202615171ef52fbae2e6c17a35b5c36c Mon Sep 17 00:00:00 2001
+From: "Ahmed (Student 4)" <student4@example.com>
+Date: Fri, 11 Dec 2026 20:29:41 +0000
+Subject: [PATCH 02/10] test(notifications): failing tests - templates, dedup,
+ 3 retries then undelivered, hard case 5 (RED)
+
+AI-assisted: tests drafted with Claude, reviewed and edited by Student 4.
+---
+ modules/ahmed/broker/__init__.py              |   0
+ modules/ahmed/broker/tests/__init__.py        |   0
+ modules/ahmed/notifications/__init__.py       |   0
+ modules/ahmed/notifications/tests/__init__.py |   0
+ modules/ahmed/notifications/tests/helpers.py  |  35 +++++
+ .../notifications/tests/test_hard_case_5.py   |  89 +++++++++++
+ .../tests/test_notification_service.py        | 143 ++++++++++++++++++
+ 7 files changed, 267 insertions(+)
+ create mode 100644 modules/ahmed/broker/__init__.py
+ create mode 100644 modules/ahmed/broker/tests/__init__.py
+ create mode 100644 modules/ahmed/notifications/__init__.py
+ create mode 100644 modules/ahmed/notifications/tests/__init__.py
+ create mode 100644 modules/ahmed/notifications/tests/helpers.py
+ create mode 100644 modules/ahmed/notifications/tests/test_hard_case_5.py
+ create mode 100644 modules/ahmed/notifications/tests/test_notification_service.py
+
+diff --git a/modules/ahmed/broker/__init__.py b/modules/ahmed/broker/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/ahmed/broker/tests/__init__.py b/modules/ahmed/broker/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/ahmed/notifications/__init__.py b/modules/ahmed/notifications/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/ahmed/notifications/tests/__init__.py b/modules/ahmed/notifications/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/ahmed/notifications/tests/helpers.py b/modules/ahmed/notifications/tests/helpers.py
+new file mode 100644
+index 0000000..e2a6528
+--- /dev/null
++++ b/modules/ahmed/notifications/tests/helpers.py
+@@ -0,0 +1,35 @@
++from decimal import Decimal
++from uuid import uuid4
++
++from broker.events import PAYMENT_COMPLETED, PAYMENT_FAILED, PAYMENT_PENDING, Event
++from notifications.adapters.fakes import FakeSender, InMemoryContacts, ManualClock
++from notifications.adapters.memory_repo import InMemoryNotificationRepository
++from notifications.domain.models import Channel, Contact
++from notifications.domain.service import NotificationConfig, NotificationService
++
++FAST_RETRIES = NotificationConfig(max_retries=3, retry_delays_seconds=(10, 20, 30))
++
++
++def build(sms_down=False, push_down=False, contact=None, config=FAST_RETRIES):
++    """Notification service wired with fakes. `ctx.sms.calls` counts every send attempt."""
++    customer = uuid4()
++    ctx = type("Ctx", (), {})()
++    ctx.customer = customer
++    ctx.clock = ManualClock()
++    ctx.sms = FakeSender(Channel.SMS, down=sms_down)
++    ctx.push = FakeSender(Channel.PUSH, down=push_down)
++    ctx.email = FakeSender(Channel.EMAIL)
++    ctx.repo = InMemoryNotificationRepository()
++    ctx.contacts = InMemoryContacts({customer: contact or Contact(
++        phone="+201000000001", push_token="tok-1", email="sara@example.com")})
++    ctx.service = NotificationService(
++        ctx.repo, {Channel.SMS: ctx.sms, Channel.PUSH: ctx.push, Channel.EMAIL: ctx.email},
++        ctx.contacts, config, clock=ctx.clock.now)
++    return ctx
++
++
++def event(ctx, name=PAYMENT_COMPLETED, reference="PAY-2026-AAAA", total="352.50", reason=""):
++    return Event(name, {"reference": reference, "customer_id": str(ctx.customer),
++                        "state": {PAYMENT_COMPLETED: "Completed", PAYMENT_FAILED: "Refunded",
++                                  PAYMENT_PENDING: "Unknown"}[name],
++                        "total": str(Decimal(total)), "reason": reason})
+diff --git a/modules/ahmed/notifications/tests/test_hard_case_5.py b/modules/ahmed/notifications/tests/test_hard_case_5.py
+new file mode 100644
+index 0000000..5b2389c
+--- /dev/null
++++ b/modules/ahmed/notifications/tests/test_hard_case_5.py
+@@ -0,0 +1,89 @@
++"""Hard case 5: the SMS provider is down at the moment a payment completes (US-22.4, FR-23).
++
++Integration test: Moamen's real PaymentService + the in-process event bus + the notification
++service. The payment must end Completed and stay untouched, whatever happens to the SMS."""
++import unittest
++from decimal import Decimal
++
++from broker.events import PAYMENT_COMPLETED, PAYMENT_FAILED, PAYMENT_PENDING
++from broker.in_process import InProcessEventBus
++from notifications.consumer import subscribe_notifications
++from notifications.domain.models import Channel, Status
++from notifications.tests.helpers import build
++from payments.adapters.fakes import (FakeAudit, FakeBiller, FakeFees, FakeFraud, FakeScheduler,
++                                     FakeWallet, InMemoryRepo)
++from payments.domain.ports import PayRequest
++from payments.domain.service import PaymentService
++from payments.domain.states import PaymentState as S
++
++
++def payment_system(sms_down, biller_answers=("approve",)):
++    n = build(sms_down=sms_down)
++    bus = InProcessEventBus()
++    subscribe_notifications(bus, n.service)
++    wallet = FakeWallet({n.customer: Decimal("1000.00")})
++    biller = FakeBiller(wallet, *biller_answers)
++    repo = InMemoryRepo()
++    service = PaymentService(repo, wallet, FakeFees(), FakeFraud(), lambda _id: biller,
++                             FakeAudit(), bus, FakeScheduler())
++    return n, service, wallet, repo
++
++
++def pay(n, service):
++    return service.pay(PayRequest(n.customer, "K1", "electro-1", "METER-1", Decimal("350.00")))
++
++
++class HardCase5Test(unittest.TestCase):
++    def test_sms_provider_down_payment_still_completes_and_sms_enters_retry(self):
++        n, service, wallet, _ = payment_system(sms_down=True)
++        p = pay(n, service)
++        self.assertEqual(p.state, S.COMPLETED)                                  # never rolled back
++        self.assertEqual(wallet.available[n.customer], Decimal("647.50"))      # money captured
++        sms = next(x for x in n.repo.all() if x.channel == Channel.SMS)
++        self.assertEqual(sms.status, Status.RETRYING)
++        push = next(x for x in n.repo.all() if x.channel == Channel.PUSH)
++        self.assertEqual(push.status, Status.DELIVERED)
++
++    def test_after_all_retries_sms_is_undelivered_and_payment_is_unchanged(self):
++        n, service, wallet, repo = payment_system(sms_down=True)
++        p = pay(n, service)
++        history_before = list(p.history)
++        for _ in range(10):
++            n.clock.advance(60)
++            n.service.retry_due()
++        sms = next(x for x in n.repo.all() if x.channel == Channel.SMS)
++        self.assertEqual((sms.status, sms.retry_count), (Status.UNDELIVERED, 3))
++        stored = repo.get(p.reference)
++        self.assertEqual(stored.state, S.COMPLETED)
++        self.assertEqual(stored.history, history_before)                        # no new transition
++        self.assertEqual(wallet.available[n.customer], Decimal("647.50"))
++
++    def test_sms_comes_back_during_retries_and_is_delivered(self):
++        n, service, _, _ = payment_system(sms_down=True)
++        pay(n, service)
++        n.clock.advance(10)
++        n.service.retry_due()
++        n.sms.down = False
++        n.clock.advance(20)
++        n.service.retry_due()
++        sms = next(x for x in n.repo.all() if x.channel == Channel.SMS)
++        self.assertEqual(sms.status, Status.DELIVERED)
++
++    def test_crashing_notification_handler_cannot_fail_the_payment(self):
++        n, service, _, _ = payment_system(sms_down=False)
++        n.contacts.explode = True                       # contact directory raises on lookup
++        p = pay(n, service)
++        self.assertEqual(p.state, S.COMPLETED)
++
++    def test_failure_and_timeout_notifications_follow_the_same_isolation(self):
++        n, service, _, _ = payment_system(sms_down=True, biller_answers=("refuse:no such bill",))
++        p = pay(n, service)
++        self.assertEqual(p.state, S.REFUNDED)
++        n2, service2, _, _ = payment_system(sms_down=True, biller_answers=("timeout",))
++        self.assertEqual(pay(n2, service2).state, S.UNKNOWN)
++        self.assertEqual(PAYMENT_FAILED, "PaymentFailed")
++        self.assertEqual((PAYMENT_PENDING, PAYMENT_COMPLETED), ("PaymentPending", "PaymentCompleted"))
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/modules/ahmed/notifications/tests/test_notification_service.py b/modules/ahmed/notifications/tests/test_notification_service.py
+new file mode 100644
+index 0000000..b42e73e
+--- /dev/null
++++ b/modules/ahmed/notifications/tests/test_notification_service.py
+@@ -0,0 +1,143 @@
++import unittest
++from datetime import timedelta
++from uuid import uuid4
++
++from broker.events import PAYMENT_COMPLETED, PAYMENT_FAILED, PAYMENT_PENDING, Event
++from notifications.domain.models import Channel, Contact, Status
++from notifications.domain.templates import UnknownTemplate, render
++from notifications.tests.helpers import build, event
++
++
++def drain(ctx, step_seconds=60, rounds=10):
++    """Let time pass and run the retry worker until nothing is due."""
++    for _ in range(rounds):
++        ctx.clock.advance(step_seconds)
++        ctx.service.retry_due()
++
++
++class SendTest(unittest.TestCase):
++    def test_completed_sends_sms_push_and_email_with_reference_and_total(self):  # US-22.1
++        c = build()
++        sent = c.service.handle_event(event(c))
++        self.assertEqual({n.channel for n in sent}, {Channel.SMS, Channel.PUSH, Channel.EMAIL})
++        self.assertTrue(all(n.status == Status.DELIVERED for n in sent))
++        body = c.sms.sent[0][2]
++        self.assertIn("PAY-2026-AAAA", body)
++        self.assertIn("352.50", body)
++
++    def test_failed_message_contains_reason_and_hold_release(self):  # US-22.2
++        c = build()
++        c.service.handle_event(event(c, PAYMENT_FAILED, reason="amount above bill"))
++        self.assertIn("amount above bill", c.sms.sent[0][2])
++
++    def test_pending_says_processing_and_never_completed_or_failed(self):  # US-22.3
++        c = build()
++        c.service.handle_event(event(c, PAYMENT_PENDING))
++        text = c.sms.sent[0][2].lower()
++        self.assertIn("processing", text)
++        self.assertNotIn("completed", text)
++        self.assertNotIn("failed", text)
++
++    def test_email_is_skipped_when_customer_has_no_email(self):
++        c = build(contact=Contact(phone="+201000000001", push_token="tok-1"))
++        sent = c.service.handle_event(event(c))
++        self.assertEqual({n.channel for n in sent}, {Channel.SMS, Channel.PUSH})
++        self.assertEqual(c.email.calls, 0)
++
++    def test_unknown_customer_or_event_is_ignored_without_error(self):
++        c = build()
++        stranger = Event(PAYMENT_COMPLETED, {"reference": "PAY-1", "customer_id": str(uuid4()),
++                                             "state": "Completed", "total": "10.00", "reason": ""})
++        self.assertEqual(c.service.handle_event(stranger), [])
++        self.assertEqual(c.service.handle_event(Event("SomethingElse", {})), [])
++
++    def test_arabic_template_is_available_and_unknown_template_raises(self):
++        subject, body = render(PAYMENT_COMPLETED, Channel.SMS, "ar",
++                               {"reference": "PAY-1", "total": "10.00"})
++        self.assertIn("PAY-1", body)
++        self.assertNotEqual(body, render(PAYMENT_COMPLETED, Channel.SMS, "en",
++                                         {"reference": "PAY-1", "total": "10.00"})[1])
++        with self.assertRaises(UnknownTemplate):
++            render("Nope", Channel.SMS, "en", {})
++
++
++class IdempotencyTest(unittest.TestCase):
++    def test_same_event_twice_sends_once(self):  # at-least-once broker => consumer dedup
++        c = build()
++        c.service.handle_event(event(c))
++        c.service.handle_event(event(c))
++        self.assertEqual((c.sms.calls, c.push.calls, c.email.calls), (1, 1, 1))
++
++    def test_same_payment_different_event_is_a_new_notification(self):
++        c = build()
++        c.service.handle_event(event(c, PAYMENT_PENDING))
++        c.service.handle_event(event(c, PAYMENT_COMPLETED))
++        self.assertEqual(c.sms.calls, 2)
++
++    def test_redelivery_after_crash_sends_a_notification_that_was_never_attempted(self):
++        c = build()
++        first = c.service.handle_event(event(c))[0]
++        pending = type(first)(**{**first.__dict__, "id": "x", "dedup_key": "crash-key",
++                                 "status": Status.PENDING, "delivered_at": None})
++        c.repo.add_if_absent(pending)             # saved, process died before the send
++        c.service.attempt(pending.id)
++        self.assertEqual(c.repo.get("x").status, Status.DELIVERED)
++
++
++class RetryTest(unittest.TestCase):                                              # US-23
++    def test_failure_goes_to_retrying_and_is_not_retried_before_its_time(self):
++        c = build(sms_down=True)
++        sms = next(n for n in c.service.handle_event(event(c)) if n.channel == Channel.SMS)
++        self.assertEqual((sms.status, sms.retry_count), (Status.RETRYING, 0))
++        self.assertEqual(c.service.retry_due(), 0)
++        c.clock.advance(10)
++        self.assertEqual(c.service.retry_due(), 1)
++
++    def test_succeeds_on_second_retry_then_stops(self):                          # US-23.2
++        c = build(sms_down=True)
++        sms = next(n for n in c.service.handle_event(event(c)) if n.channel == Channel.SMS)
++        c.clock.advance(10)
++        c.service.retry_due()                       # retry 1 fails
++        c.sms.down = False
++        c.clock.advance(20)
++        c.service.retry_due()                       # retry 2 succeeds
++        sms = c.repo.get(sms.id)
++        self.assertEqual((sms.status, sms.retry_count), (Status.DELIVERED, 2))
++        self.assertIsNotNone(sms.delivered_at)
++        calls = c.sms.calls
++        drain(c)
++        self.assertEqual(c.sms.calls, calls)        # no further attempts
++
++    def test_three_retries_then_undelivered_with_last_error_and_no_fourth_retry(self):  # US-23.3
++        c = build(sms_down=True)
++        sms = next(n for n in c.service.handle_event(event(c)) if n.channel == Channel.SMS)
++        drain(c)
++        sms = c.repo.get(sms.id)
++        self.assertEqual(c.sms.calls, 4)            # 1 first attempt + 3 retries
++        self.assertEqual((sms.status, sms.retry_count), (Status.UNDELIVERED, 3))
++        self.assertIn("gateway down", sms.last_error)
++        self.assertIsNone(sms.next_retry_at)
++
++    def test_one_channel_down_does_not_block_the_others(self):
++        c = build(sms_down=True)
++        by_channel = {n.channel: n for n in c.service.handle_event(event(c))}
++        self.assertEqual(by_channel[Channel.PUSH].status, Status.DELIVERED)
++        self.assertEqual(by_channel[Channel.EMAIL].status, Status.DELIVERED)
++
++    def test_unexpected_sender_exception_is_treated_as_a_failure_not_a_crash(self):
++        c = build()
++        c.sms.raises = RuntimeError("socket closed")
++        sms = next(n for n in c.service.handle_event(event(c)) if n.channel == Channel.SMS)
++        self.assertEqual(sms.status, Status.RETRYING)
++        self.assertIn("socket closed", sms.last_error)
++
++    def test_delivered_notification_is_never_sent_again_by_the_worker(self):     # US-23.4
++        c = build()
++        c.service.handle_event(event(c))
++        drain(c)
++        self.assertEqual((c.sms.calls, c.push.calls), (1, 1))
++
++    def test_due_time_uses_the_configured_delays(self):
++        c = build(sms_down=True)
++        sms = next(n for n in c.service.handle_event(event(c)) if n.channel == Channel.SMS)
++        self.assertEqual(sms.next_retry_at - c.clock.now(), timedelta(seconds=10))
+-- 
+2.43.0
+

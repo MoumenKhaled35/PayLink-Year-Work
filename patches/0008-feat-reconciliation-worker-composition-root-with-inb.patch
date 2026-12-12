@@ -1,0 +1,125 @@
+From cadbed39ef0fb4ce2e28cf9aea7ce1de5648cf1e Mon Sep 17 00:00:00 2001
+From: "Ahmed (Student 4)" <student4@example.com>
+Date: Sat, 12 Dec 2026 16:50:01 +0000
+Subject: [PATCH 08/10] feat(reconciliation): worker composition root with
+ inbox scan, event consumer, alert events (TDD)
+
+AI-assisted: drafted with Claude, reviewed by Student 4.
+---
+ modules/ahmed/reconciliation/container.py     | 60 +++++++++++++++++++
+ .../reconciliation/tests/test_container.py    | 36 +++++++++++
+ 2 files changed, 96 insertions(+)
+ create mode 100644 modules/ahmed/reconciliation/container.py
+ create mode 100644 modules/ahmed/reconciliation/tests/test_container.py
+
+diff --git a/modules/ahmed/reconciliation/container.py b/modules/ahmed/reconciliation/container.py
+new file mode 100644
+index 0000000..115d100
+--- /dev/null
++++ b/modules/ahmed/reconciliation/container.py
+@@ -0,0 +1,60 @@
++"""Composition root of the reconciliation worker. Environment variables: REDIS_URL,
++SETTLEMENT_INBOX, REPORTS_DIR, INBOX_SCAN_SECONDS, RECON_CUTOFF ("23:00", Cairo time),
++HEARTBEAT_FILE, MAX_DELIVERIES, plus the Django/PostgreSQL settings of the payments module
++(POSTGRES_HOST, POSTGRES_DB, POSTGRES_USER, POSTGRES_PASSWORD) when the real gateway is used."""
++import os
++import time
++from datetime import time as clock_time
++
++from broker.redis_streams import RedisStreamsConsumer, RedisStreamsPublisher, redis_client
++from broker.worker import DEFAULT_HEARTBEAT, Worker
++from reconciliation.adapters.alerts import CompositeAlertSink, EventAlertSink, LogAlertSink
++from reconciliation.adapters.payments_adapter import PaymentServiceAdapter
++from reconciliation.adapters.report_store import FileReportStore
++from reconciliation.consumer import SettlementFileHandler, SettlementInbox, handlers_for
++from reconciliation.domain.service import ReconciliationConfig, ReconciliationService
++
++
++def django_gateway() -> PaymentServiceAdapter:
++    """Real adapter over Moamen's PaymentService + PostgreSQL. Needs the payments module on the
++    PYTHONPATH (the Docker image sets it)."""
++    os.environ.setdefault("DJANGO_SETTINGS_MODULE", "paylink.settings")
++    import django
++    django.setup()
++    from payments.container import payment_service
++    from payments.models import PaymentModel
++
++    def unknown_refs(biller):
++        return list(PaymentModel.objects.filter(state="Unknown", biller_service_id=biller)
++                    .values_list("reference", flat=True))
++
++    return PaymentServiceAdapter(payment_service(), unknown_refs,
++                                 not_found=(PaymentModel.DoesNotExist,))
++
++
++def build_reconciliation_worker(env: dict, redis_client_=None, gateway=None):
++    client = redis_client_ or redis_client(env["REDIS_URL"], timeout=None)
++    publisher = RedisStreamsPublisher(client)
++    hour, minute = (int(x) for x in env.get("RECON_CUTOFF", "23:00").split(":"))
++    service = ReconciliationService(
++        gateway or django_gateway(), CompositeAlertSink(LogAlertSink(), EventAlertSink(publisher)),
++        ReconciliationConfig(cutoff_time=clock_time(hour, minute)))
++    store = FileReportStore(env.get("REPORTS_DIR", "/data/reports"))
++    consumer = RedisStreamsConsumer(
++        client, group="reconciliation", consumer=env.get("HOSTNAME", "reconciliation-1"),
++        handlers=handlers_for(SettlementFileHandler(service, store)),
++        max_deliveries=int(env.get("MAX_DELIVERIES", 5)),
++        min_idle_ms=int(env.get("MIN_IDLE_MS", 30_000)), start_id=env.get("STREAM_START_ID", "0"))
++    consumer.ensure_group()
++    inbox = SettlementInbox(env.get("SETTLEMENT_INBOX", "/data/settlement-inbox"), store, publisher)
++    every, last = float(env.get("INBOX_SCAN_SECONDS", 30)), [None]
++
++    def scan():                       # announce new files at most every `every` seconds
++        now = time.monotonic()
++        if last[0] is None or now - last[0] >= every:
++            last[0] = now
++            inbox.scan_and_publish()
++
++    worker = Worker(poll=lambda: consumer.poll_once(block_ms=1000), ticks=[scan],
++                    heartbeat_path=env.get("HEARTBEAT_FILE", DEFAULT_HEARTBEAT))
++    return worker, service
+diff --git a/modules/ahmed/reconciliation/tests/test_container.py b/modules/ahmed/reconciliation/tests/test_container.py
+new file mode 100644
+index 0000000..2beee64
+--- /dev/null
++++ b/modules/ahmed/reconciliation/tests/test_container.py
+@@ -0,0 +1,36 @@
++import json
++import os
++import tempfile
++import unittest
++from pathlib import Path
++
++import fakeredis
++
++from broker.events import CRITICAL_DISCREPANCY
++from broker.redis_streams import STREAM, RedisStreamsPublisher
++from broker.worker import is_healthy
++from reconciliation.container import build_reconciliation_worker
++from reconciliation.tests.helpers import BILLER, TOMORROW, Env
++
++
++class ReconciliationWorkerTest(unittest.TestCase):
++    def test_worker_scans_inbox_consumes_its_own_event_and_alerts_on_hard_case_7(self):
++        client = fakeredis.FakeRedis(decode_responses=True)
++        e = Env()
++        p = e.refunded()
++        with tempfile.TemporaryDirectory() as d:
++            inbox = Path(d) / "inbox"
++            inbox.mkdir()
++            (inbox / f"settlement_{BILLER}_{TOMORROW:%Y%m%d}.csv").write_text(
++                f"reference,amount,status\n{p.reference},350.00,PAID\n")
++            env = {"SETTLEMENT_INBOX": str(inbox), "REPORTS_DIR": str(Path(d) / "reports"),
++                   "HEARTBEAT_FILE": os.path.join(d, "beat"), "MIN_IDLE_MS": "0"}
++            worker, _ = build_reconciliation_worker(env, client, gateway=e.service.payments)
++            worker.run_once()          # tick announces the file ...
++            worker.run_once()          # ... next poll consumes the event
++            report = json.loads(next((Path(d) / "reports").glob("*.json")).read_text())
++            self.assertEqual((report["critical_count"], report["status"]), (1, "RECONCILED"))
++            names = [f["name"] for _, f in client.xrange(STREAM)]
++            self.assertIn(CRITICAL_DISCREPANCY, names)             # alert event on the broker
++            self.assertTrue(is_healthy(env["HEARTBEAT_FILE"], 5))
++            self.assertIsNotNone(RedisStreamsPublisher)
+-- 
+2.43.0
+

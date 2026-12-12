@@ -1,0 +1,46 @@
+From 3c5b40f4a952d46af1a22981a5e624d0c1db510f Mon Sep 17 00:00:00 2001
+From: "Ahmed (Student 4)" <student4@example.com>
+Date: Fri, 11 Dec 2026 20:28:07 +0000
+Subject: [PATCH 01/10] chore(test): one pytest config for all modules +
+ coverage gate (NFR-6); ruff ignores for teammate module
+
+---
+ pyproject.toml | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/pyproject.toml b/pyproject.toml
+index e99cf60..d837b90 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -5,6 +5,25 @@ target-version = "py312"
+ [tool.ruff.lint]
+ select = ["E", "F", "I"]
+ 
++[tool.ruff.lint.isort]
++known-first-party = ["app", "broker", "notifications", "reconciliation", "payments", "audit", "paylink"]
++
++[tool.ruff.lint.per-file-ignores]
++# Teammate module (Moamen): style is not reformatted by Student 4 to keep his history clean.
++"modules/moamen/**" = ["E501", "I001", "F401", "E401"]
++
+ [tool.pytest.ini_options]
+-pythonpath = ["."]
+-testpaths = ["tests"]
+\ No newline at end of file
++# One command runs every module's tests: root API, Student 4 modules, Moamen's payment domain.
++pythonpath = [".", "modules/ahmed", "modules/moamen/payments"]
++testpaths = ["tests", "modules/ahmed", "modules/moamen/payments/payments/tests"]
++
++[tool.coverage.run]
++branch = true
++source = ["app", "modules/ahmed", "modules/moamen/payments/payments/domain"]
++omit = ["*/tests/*", "*/__init__.py"]
++
++[tool.coverage.report]
++# NFR-6: the build fails below 70% line coverage on domain logic.
++fail_under = 70
++show_missing = true
++skip_empty = true
+-- 
+2.43.0
+
