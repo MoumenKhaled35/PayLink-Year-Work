@@ -1,0 +1,8 @@
+{
+  "11111111-1111-1111-1111-111111111111": {
+    "phone": "+201000000001",
+    "email": "demo.customer@example.com",
+    "push_token": "demo-push-token",
+    "locale": "ar"
+  }
+}
