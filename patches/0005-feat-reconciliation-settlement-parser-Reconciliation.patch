@@ -1,0 +1,420 @@
+From 6538cb17bc34e805891440cd57d1515602a8512d Mon Sep 17 00:00:00 2001
+From: "Ahmed (Student 4)" <student4@example.com>
+Date: Fri, 11 Dec 2026 20:32:03 +0000
+Subject: [PATCH 05/10] feat(reconciliation): settlement parser +
+ ReconciliationService, CRITICAL_DISCREPANCY for hard case 7 (GREEN)
+
+Unknown is resolved only through PaymentService.apply_biller_result (state machine + audit stay
+in charge). Failed/Refunded/Rejected shown as paid in the file is flagged, never auto-changed.
+
+AI-assisted: implementation drafted with Claude, reviewed by Student 4.
+---
+ .../ahmed/reconciliation/adapters/__init__.py |   0
+ .../ahmed/reconciliation/adapters/fakes.py    |   6 +
+ .../adapters/payments_adapter.py              |  38 ++++++
+ .../ahmed/reconciliation/domain/__init__.py   |   0
+ modules/ahmed/reconciliation/domain/models.py |  82 ++++++++++++
+ modules/ahmed/reconciliation/domain/parser.py |  63 +++++++++
+ modules/ahmed/reconciliation/domain/ports.py  |  34 +++++
+ .../ahmed/reconciliation/domain/service.py    | 123 ++++++++++++++++++
+ 8 files changed, 346 insertions(+)
+ create mode 100644 modules/ahmed/reconciliation/adapters/__init__.py
+ create mode 100644 modules/ahmed/reconciliation/adapters/fakes.py
+ create mode 100644 modules/ahmed/reconciliation/adapters/payments_adapter.py
+ create mode 100644 modules/ahmed/reconciliation/domain/__init__.py
+ create mode 100644 modules/ahmed/reconciliation/domain/models.py
+ create mode 100644 modules/ahmed/reconciliation/domain/parser.py
+ create mode 100644 modules/ahmed/reconciliation/domain/ports.py
+ create mode 100644 modules/ahmed/reconciliation/domain/service.py
+
+diff --git a/modules/ahmed/reconciliation/adapters/__init__.py b/modules/ahmed/reconciliation/adapters/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/ahmed/reconciliation/adapters/fakes.py b/modules/ahmed/reconciliation/adapters/fakes.py
+new file mode 100644
+index 0000000..168e983
+--- /dev/null
++++ b/modules/ahmed/reconciliation/adapters/fakes.py
+@@ -0,0 +1,6 @@
++class RecordingAlerts:
++    def __init__(self):
++        self.raised = []
++
++    def raise_alert(self, discrepancy):
++        self.raised.append(discrepancy)
+diff --git a/modules/ahmed/reconciliation/adapters/payments_adapter.py b/modules/ahmed/reconciliation/adapters/payments_adapter.py
+new file mode 100644
+index 0000000..a0b269c
+--- /dev/null
++++ b/modules/ahmed/reconciliation/adapters/payments_adapter.py
+@@ -0,0 +1,38 @@
++"""Adapter from the reconciliation port to Moamen's PaymentService (the only file in this module
++that knows his classes). Works with the Django repository and with the in-memory test repository."""
++from typing import Callable, Iterable, Optional
++
++from payments.domain.ports import BillerResult, BillerStatus
++from reconciliation.domain.ports import PaymentSnapshot
++
++
++class PaymentServiceAdapter:
++    def __init__(self, service, unknown_refs: Callable[[str], Iterable[str]],
++                 not_found: tuple = (KeyError,), source: str = "settlement file"):
++        self.service, self.unknown_refs = service, unknown_refs
++        self.not_found, self.source = not_found, source
++
++    def find(self, reference: str) -> Optional[PaymentSnapshot]:
++        try:
++            p = self.service.repo.get(reference)
++        except self.not_found:
++            return None
++        unknown_since = next((h.at for h in reversed(p.history)
++                              if h.new_state.value == "Unknown"), None)
++        return PaymentSnapshot(p.reference, p.state.value, p.bill_amount, p.biller_service_id,
++                               unknown_since)
++
++    def unknown_payments(self, biller, unknown_before):
++        found = (self.find(ref) for ref in self.unknown_refs(biller))
++        return [s for s in found if s and s.state == "Unknown" and s.unknown_since
++                and s.unknown_since <= unknown_before]
++
++    def confirm_paid(self, reference: str) -> str:
++        self.service.apply_biller_result(
++            reference, BillerResult(BillerStatus.APPROVED), self.source)
++        return self.find(reference).state
++
++    def confirm_failed(self, reference: str, reason: str) -> str:
++        self.service.apply_biller_result(
++            reference, BillerResult(BillerStatus.REFUSED, reason), self.source)
++        return self.find(reference).state
+diff --git a/modules/ahmed/reconciliation/domain/__init__.py b/modules/ahmed/reconciliation/domain/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/modules/ahmed/reconciliation/domain/models.py b/modules/ahmed/reconciliation/domain/models.py
+new file mode 100644
+index 0000000..f660369
+--- /dev/null
++++ b/modules/ahmed/reconciliation/domain/models.py
+@@ -0,0 +1,82 @@
++from dataclasses import dataclass, field
++from datetime import date
++from decimal import Decimal
++from enum import Enum
++from typing import Optional
++
++
++class SettlementStatus(str, Enum):
++    PAID = "PAID"
++    FAILED = "FAILED"
++
++
++class DiscrepancyKind(str, Enum):
++    # Final states contradict each other (hard case 7)
++    CRITICAL_DISCREPANCY = "CRITICAL_DISCREPANCY"
++    AMOUNT_MISMATCH = "AMOUNT_MISMATCH"
++    UNKNOWN_REFERENCE = "UNKNOWN_REFERENCE"
++    MALFORMED_LINE = "MALFORMED_LINE"
++    DUPLICATE_LINE = "DUPLICATE_LINE"
++
++
++@dataclass(frozen=True)
++class SettlementLine:
++    reference: str
++    amount: Decimal
++    status: SettlementStatus
++
++
++@dataclass(frozen=True)
++class SettlementFile:
++    biller: str                       # biller_service_id, same value as in payments
++    date: date                        # Cairo calendar day the file settles
++    lines: tuple = ()
++    rejected_lines: tuple = ()        # (line number, raw text, reason): unreadable lines
++
++
++@dataclass(frozen=True)
++class Discrepancy:
++    kind: DiscrepancyKind
++    reference: str
++    biller: str
++    detail: str
++    our_state: Optional[str] = None
++    file_status: Optional[str] = None
++    our_amount: Optional[Decimal] = None
++    file_amount: Optional[Decimal] = None
++    variance: Optional[Decimal] = None      # file amount minus PayLink amount
++
++    def to_dict(self) -> dict:
++        return {k: (str(v) if isinstance(v, Decimal) else getattr(v, "value", v))
++                for k, v in self.__dict__.items()}
++
++
++@dataclass
++class ReconciliationReport:
++    biller: str
++    date: date
++    matched: int = 0
++    resolved_completed: int = 0
++    resolved_failed: int = 0
++    net_settlement: Decimal = Decimal("0.00")   # sum of PAID lines both sides agree on
++    discrepancies: list = field(default_factory=list)
++
++    @property
++    def resolved_unknown(self) -> int:
++        return self.resolved_completed + self.resolved_failed
++
++    @property
++    def has_critical(self) -> bool:
++        return any(d.kind == DiscrepancyKind.CRITICAL_DISCREPANCY for d in self.discrepancies)
++
++    def to_dict(self) -> dict:
++        return {
++            "biller": self.biller, "date": self.date.isoformat(), "matched": self.matched,
++            "resolved_completed": self.resolved_completed, "resolved_failed": self.resolved_failed,
++            "resolved_unknown": self.resolved_unknown,
++            "net_settlement": str(self.net_settlement.quantize(Decimal("0.01"))),
++            "discrepancy_count": len(self.discrepancies),
++            "critical_count": sum(d.kind == DiscrepancyKind.CRITICAL_DISCREPANCY
++                                  for d in self.discrepancies),
++            "discrepancies": [d.to_dict() for d in self.discrepancies],
++        }
+diff --git a/modules/ahmed/reconciliation/domain/parser.py b/modules/ahmed/reconciliation/domain/parser.py
+new file mode 100644
+index 0000000..bf813b8
+--- /dev/null
++++ b/modules/ahmed/reconciliation/domain/parser.py
+@@ -0,0 +1,63 @@
++"""Settlement file format used by PayLink (assumption A-18, to confirm with the billers):
++CSV with header `reference,amount,status[,settled_at]`, status PAID or FAILED, amount in EGP.
++File name: settlement_<biller_service_id>_<YYYYMMDD>.csv"""
++import csv
++import io
++import re
++from datetime import date, datetime
++from decimal import Decimal, InvalidOperation
++from typing import Optional
++
++from reconciliation.domain.models import SettlementFile, SettlementLine, SettlementStatus
++
++REQUIRED_COLUMNS = ("reference", "amount", "status")
++FILENAME = re.compile(r"^settlement_(?P<biller>[A-Za-z0-9\-]+)_(?P<day>\d{8})\.csv$")
++
++
++class SettlementFormatError(Exception):
++    """The whole file cannot be trusted (no header, missing column)."""
++
++
++def parse_settlement_filename(name: str) -> Optional[tuple[str, date]]:
++    m = FILENAME.match(name)
++    if not m:
++        return None
++    try:
++        return m["biller"], datetime.strptime(m["day"], "%Y%m%d").date()
++    except ValueError:
++        return None
++
++
++def parse_settlement_csv(text: str, biller: str, day: date) -> SettlementFile:
++    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
++    if not reader.fieldnames:
++        raise SettlementFormatError("empty settlement file")
++    reader.fieldnames = [(name or "").strip().lower() for name in reader.fieldnames]
++    missing = [c for c in REQUIRED_COLUMNS if c not in reader.fieldnames]
++    if missing:
++        raise SettlementFormatError(f"missing column(s): {', '.join(missing)}")
++    lines, rejected = [], []
++    for row in reader:
++        raw = ",".join(str(v) for v in row.values() if v is not None)
++        try:
++            lines.append(_parse_row(row))
++        except ValueError as exc:
++            rejected.append((reader.line_num, raw, str(exc)))
++    return SettlementFile(biller, day, tuple(lines), tuple(rejected))
++
++
++def _parse_row(row: dict) -> SettlementLine:
++    reference = (row.get("reference") or "").strip()
++    if not reference:
++        raise ValueError("reference is empty")
++    try:
++        amount = Decimal((row.get("amount") or "").strip())
++    except InvalidOperation:
++        raise ValueError("amount is not a number") from None
++    if not amount.is_finite() or amount <= 0:
++        raise ValueError("amount must be positive")
++    try:
++        status = SettlementStatus((row.get("status") or "").strip().upper())
++    except ValueError:
++        raise ValueError("status must be PAID or FAILED") from None
++    return SettlementLine(reference, amount, status)
+diff --git a/modules/ahmed/reconciliation/domain/ports.py b/modules/ahmed/reconciliation/domain/ports.py
+new file mode 100644
+index 0000000..e5e30b9
+--- /dev/null
++++ b/modules/ahmed/reconciliation/domain/ports.py
+@@ -0,0 +1,34 @@
++from dataclasses import dataclass
++from datetime import datetime
++from decimal import Decimal
++from typing import Optional, Protocol
++
++from reconciliation.domain.models import Discrepancy
++
++
++@dataclass(frozen=True)
++class PaymentSnapshot:
++    reference: str
++    state: str                       # PaymentState value: "Unknown", "Completed", ...
++    bill_amount: Decimal
++    biller_service_id: str
++    unknown_since: Optional[datetime] = None
++
++
++class PaymentGatewayPort(Protocol):
++    """How reconciliation sees Payment Processing. It never edits payments directly: state
++    changes go through the payment service so the state machine and the audit log stay in charge."""
++
++    def find(self, reference: str) -> Optional[PaymentSnapshot]: ...
++
++    def unknown_payments(self, biller: str, unknown_before: datetime) -> list[PaymentSnapshot]: ...
++
++    def confirm_paid(self, reference: str) -> str:
++        """Unknown/SentToBiller -> Completed. Returns the resulting state."""
++
++    def confirm_failed(self, reference: str, reason: str) -> str:
++        """Unknown/SentToBiller -> Failed -> Refunded. Returns the resulting state."""
++
++
++class AlertSinkPort(Protocol):
++    def raise_alert(self, discrepancy: Discrepancy) -> None: ...
+diff --git a/modules/ahmed/reconciliation/domain/service.py b/modules/ahmed/reconciliation/domain/service.py
+new file mode 100644
+index 0000000..f862d25
+--- /dev/null
++++ b/modules/ahmed/reconciliation/domain/service.py
+@@ -0,0 +1,123 @@
++import logging
++from dataclasses import dataclass
++from datetime import datetime, time
++from decimal import Decimal
++from typing import Optional
++from zoneinfo import ZoneInfo
++
++from reconciliation.domain.models import (
++    Discrepancy,
++    DiscrepancyKind,
++    ReconciliationReport,
++    SettlementFile,
++    SettlementLine,
++    SettlementStatus,
++)
++
++log = logging.getLogger("paylink.reconciliation")
++K = DiscrepancyKind
++IN_FLIGHT = ("Unknown", "SentToBiller")        # the only states a settlement file may resolve
++SETTLED = {SettlementStatus.PAID: "Completed"}
++CLOSED_WITHOUT_PAYMENT = ("Failed", "Refunded", "Rejected")
++
++
++@dataclass(frozen=True)
++class ReconciliationConfig:
++    """Assumption A-18: payments that became Unknown before 23:00 Cairo time on the file's day
++    must be in that day's file. Later ones wait for the next file."""
++    cutoff_time: time = time(23, 0)
++    timezone: str = "Africa/Cairo"
++
++
++class ReconciliationService:
++    def __init__(self, payments, alerts, config: Optional[ReconciliationConfig] = None):
++        self.payments, self.alerts = payments, alerts
++        self.config = config or ReconciliationConfig()
++
++    def reconcile(self, file: SettlementFile) -> ReconciliationReport:
++        report = ReconciliationReport(file.biller, file.date)
++        for number, raw, reason in file.rejected_lines:
++            report.discrepancies.append(Discrepancy(
++                K.MALFORMED_LINE, "", file.biller, f"line {number}: {reason} ({raw})"))
++        seen: set[str] = set()
++        for line in file.lines:
++            if line.reference in seen:
++                report.discrepancies.append(Discrepancy(
++                    K.DUPLICATE_LINE, line.reference, file.biller,
++                    "reference appears more than once in the file; only the first line is used"))
++                continue
++            seen.add(line.reference)
++            self._line(file, line, report)
++        if not file.rejected_lines:      # an unreadable line may belong to the "missing" payment
++            self._missing_from_file(file, seen, report)
++        for d in report.discrepancies:
++            if d.kind == K.CRITICAL_DISCREPANCY:
++                self.alerts.raise_alert(d)
++        return report
++
++    # ---- one settlement line ----------------------------------------------------------
++    def _line(self, file: SettlementFile, line: SettlementLine, report: ReconciliationReport):
++        p = self.payments.find(line.reference)
++        if p is None or p.biller_service_id != file.biller:
++            where = "not found in PayLink" if p is None else f"belongs to {p.biller_service_id}"
++            report.discrepancies.append(self._d(
++                K.UNKNOWN_REFERENCE, file, line, p, f"reference {where}"))
++            return
++        conflict = self._state_conflict(p.state, line.status)
++        if conflict:
++            report.discrepancies.append(self._d(K.CRITICAL_DISCREPANCY, file, line, p, conflict))
++            return
++        if line.amount != p.bill_amount:
++            report.discrepancies.append(self._d(
++                K.AMOUNT_MISMATCH, file, line, p, "amount differs from PayLink's bill amount"))
++            return
++        if p.state in IN_FLIGHT:
++            self._resolve(file, line, p, report)
++            return
++        report.matched += 1
++        if line.status == SettlementStatus.PAID:
++            report.net_settlement += line.amount
++
++    def _resolve(self, file, line, p, report):
++        if line.status == SettlementStatus.PAID:
++            state = self.payments.confirm_paid(p.reference)
++            ok = state == "Completed"
++            report.resolved_completed += ok
++            report.net_settlement += line.amount if ok else Decimal("0")
++        else:
++            state = self.payments.confirm_failed(
++                p.reference, "settlement file: biller reports failed")
++            ok = state == "Refunded"
++            report.resolved_failed += ok
++        if not ok:
++            report.discrepancies.append(self._d(
++                K.CRITICAL_DISCREPANCY, file, line, p,
++                f"could not resolve {p.state} payment from the file; it is now {state}"))
++
++    @staticmethod
++    def _state_conflict(state: str, status: SettlementStatus) -> str:
++        """Final or pre-send states that contradict the biller's file. Never auto-corrected."""
++        if status == SettlementStatus.PAID and state in (*CLOSED_WITHOUT_PAYMENT, "Initiated",
++                                                          "FundsHeld"):
++            return f"biller received the payment but PayLink has it as {state}"
++        if status == SettlementStatus.FAILED and state in ("Completed", "Initiated", "FundsHeld"):
++            return f"biller says failed but PayLink has it as {state}"
++        return ""
++
++    # ---- Unknown payments that the file does not mention (A-13) ------------------------
++    def _missing_from_file(self, file: SettlementFile, seen: set, report: ReconciliationReport):
++        cutoff = datetime.combine(file.date, self.config.cutoff_time,
++                                  tzinfo=ZoneInfo(self.config.timezone))
++        for p in self.payments.unknown_payments(file.biller, cutoff):
++            if p.reference in seen:
++                continue
++            state = self.payments.confirm_failed(p.reference, "not in settlement file after cutoff")
++            report.resolved_failed += state == "Refunded"
++
++    @staticmethod
++    def _d(kind, file, line, p, detail) -> Discrepancy:
++        ours = p.bill_amount if p else None
++        return Discrepancy(kind, line.reference, file.biller, detail,
++                           our_state=p.state if p else None, file_status=line.status.value,
++                           our_amount=ours, file_amount=line.amount,
++                           variance=(line.amount - ours) if ours is not None else None)
+-- 
+2.43.0
+

@@ -1,0 +1,578 @@
+From 4305e01a22c9aadf87a7dd4700495c434007dcca Mon Sep 17 00:00:00 2001
+From: "Ahmed (Student 4)" <student4@example.com>
+Date: Sat, 12 Dec 2026 16:51:39 +0000
+Subject: [PATCH 09/10] feat(devops): broker + workers in compose, Dockerfile
+ for all modules, deploy/rollback scripts with tests, CI with coverage gate,
+ image build and local deploy
+
+AI-assisted: drafted with Claude, reviewed by Student 4.
+---
+ .dockerignore                                 |   9 ++
+ .github/workflows/ci.yml                      |  72 +++++++++++--
+ Dockerfile                                    |  10 +-
+ deploy/contacts.example.json                  |   8 ++
+ deploy/settlement-inbox/README.md             |   3 +
+ docker-compose.yml                            |  81 +++++++++++++-
+ modules/moamen/payments/payments/container.py |   3 +-
+ requirements.txt                              |   6 +-
+ scripts/deploy-local.sh                       |  44 ++++++++
+ scripts/lib-deploy.sh                         |  38 +++++++
+ scripts/rollback-local.sh                     |  31 ++++++
+ tests/test_deploy_scripts.py                  | 100 ++++++++++++++++++
+ 12 files changed, 392 insertions(+), 13 deletions(-)
+ create mode 100644 .dockerignore
+ create mode 100644 deploy/contacts.example.json
+ create mode 100644 deploy/settlement-inbox/README.md
+ create mode 100755 scripts/deploy-local.sh
+ create mode 100755 scripts/lib-deploy.sh
+ create mode 100755 scripts/rollback-local.sh
+ create mode 100644 tests/test_deploy_scripts.py
+
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..d665b27
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,9 @@
++.git
++.github
++__pycache__/
++*.pyc
++.pytest_cache/
++.ruff_cache/
++.coverage
++coverage.xml
++docs/
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index ba7037a..8c27c8d 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -1,14 +1,18 @@
+-name: PayLink Phase 1 CI
++name: PayLink CI/CD
+ 
+ on:
+   push:
+   pull_request:
+     branches: [ main ]
+ 
++concurrency:
++  group: ci-${{ github.ref }}
++  cancel-in-progress: true
++
+ jobs:
+-  build-lint-test:
++  test:
++    name: Lint, test, coverage
+     runs-on: ubuntu-latest
+-
+     steps:
+       - name: Checkout repository
+         uses: actions/checkout@v4
+@@ -17,6 +21,7 @@ jobs:
+         uses: actions/setup-python@v5
+         with:
+           python-version: "3.12"
++          cache: pip
+ 
+       - name: Install dependencies
+         run: |
+@@ -26,8 +31,61 @@ jobs:
+       - name: Lint with Ruff
+         run: ruff check .
+ 
+-      - name: Run Unit Tests
+-        run: pytest -v
++      - name: Shell script lint
++        run: |
++          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
++          shellcheck -x scripts/*.sh
++
++      - name: Validate docker-compose.yml
++        run: docker compose config --quiet
++
++      # One run for every module: root API, deploy scripts, Student 4 modules (broker,
++      # notifications, reconciliation) and Moamen's payment domain. fail_under = 70 (NFR-6)
++      # is read from pyproject.toml, so the build fails when coverage drops below 70%.
++      - name: Run all tests with coverage (gate 70%)
++        run: pytest -v --cov --cov-report=term-missing --cov-report=xml --junitxml=junit.xml
++
++      - name: Upload coverage and test reports
++        if: always()
++        uses: actions/upload-artifact@v4
++        with:
++          name: reports
++          path: |
++            coverage.xml
++            junit.xml
++
++  build-images:
++    name: Build Docker images
++    needs: test
++    runs-on: ubuntu-latest
++    steps:
++      - uses: actions/checkout@v4
++
++      # api, notifications-worker and reconciliation-worker share one image (same Dockerfile).
++      - name: Build all compose images
++        run: PAYLINK_TAG=${GITHUB_SHA::12} docker compose build
++
++      - name: Smoke test the image (tests run inside the container)
++        run: |
++          docker run --rm paylink-api:${GITHUB_SHA::12} \
++            python -m pytest -q tests modules/ahmed modules/moamen/payments/payments/tests
++
++  deploy-local:
++    name: Deploy locally (main only)
++    needs: build-images
++    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
++    # "Local" = the machine that runs this job. Register a self-hosted runner on the deployment
++    # machine and set the repository variable DEPLOY_RUNNER_LABEL (for example `paylink-local`);
++    # without it the job runs on a GitHub runner, which proves the pipeline but is thrown away
++    # afterwards.
++    runs-on: ${{ vars.DEPLOY_RUNNER_LABEL || 'ubuntu-latest' }}
++    environment: local
++    steps:
++      - uses: actions/checkout@v4
++
++      - name: Deploy with health check and automatic rollback
++        run: scripts/deploy-local.sh "${GITHUB_SHA}"
+ 
+-      - name: Build Docker image
+-        run: docker build -t paylink-api:phase1 .
+\ No newline at end of file
++      - name: Show running containers
++        if: always()
++        run: docker compose ps
+diff --git a/Dockerfile b/Dockerfile
+index eff26a5..657f760 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -2,16 +2,20 @@ FROM python:3.12-slim
+ 
+ WORKDIR /app
+ 
++# Root app + Student 4 workers (modules/ahmed) + Moamen's payment domain are importable together.
+ ENV PYTHONDONTWRITEBYTECODE=1 \
+-    PYTHONUNBUFFERED=1
++    PYTHONUNBUFFERED=1 \
++    PYTHONPATH=/app:/app/modules/ahmed:/app/modules/moamen/payments
+ 
+ COPY requirements.txt .
+-RUN pip install --no-cache-dir -r requirements.txt
++COPY modules/moamen/payments/requirements.txt requirements-payments.txt
++RUN pip install --no-cache-dir -r requirements.txt -r requirements-payments.txt
+ 
+ COPY app/ ./app/
+ COPY tests/ ./tests/
++COPY modules/ ./modules/
+ COPY pyproject.toml .
+ 
+ EXPOSE 8000
+ 
+-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+\ No newline at end of file
++CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+diff --git a/deploy/contacts.example.json b/deploy/contacts.example.json
+new file mode 100644
+index 0000000..456c697
+--- /dev/null
++++ b/deploy/contacts.example.json
+@@ -0,0 +1,8 @@
++{
++  "11111111-1111-1111-1111-111111111111": {
++    "phone": "+201000000001",
++    "email": "demo.customer@example.com",
++    "push_token": "demo-push-token",
++    "locale": "ar"
++  }
++}
+diff --git a/deploy/settlement-inbox/README.md b/deploy/settlement-inbox/README.md
+new file mode 100644
+index 0000000..e397196
+--- /dev/null
++++ b/deploy/settlement-inbox/README.md
+@@ -0,0 +1,3 @@
++Drop nightly settlement files here, named `settlement_<biller_service_id>_<YYYYMMDD>.csv`
++(header `reference,amount,status[,settled_at]`, status `PAID` or `FAILED`).
++The reconciliation worker announces each new file on the broker and reconciles it.
+diff --git a/docker-compose.yml b/docker-compose.yml
+index f9d795f..d4ae334 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -14,18 +14,97 @@ services:
+       timeout: 5s
+       retries: 5
+ 
++  # Message broker (ADR-004): payment events go through Redis Streams so Notifications and
++  # Reconciliation run outside the payment path. AOF keeps unread events across restarts.
++  redis:
++    image: redis:7-alpine
++    container_name: paylink-redis
++    command: ["redis-server", "--appendonly", "yes"]
++    volumes:
++      - redis-data:/data
++    healthcheck:
++      test: ["CMD", "redis-cli", "ping"]
++      interval: 5s
++      timeout: 3s
++      retries: 5
++
+   api:
+     build: .
++    image: paylink-api:${PAYLINK_TAG:-local}
+     container_name: paylink-api
+     ports:
+       - "8000:8000"
+     environment:
+       DATABASE_URL: postgresql://paylink:paylink_dev_password@db:5432/paylink_db
++      REDIS_URL: redis://redis:6379/0
+     depends_on:
+       db:
+         condition: service_healthy
++      redis:
++        condition: service_healthy
+     healthcheck:
+       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+       interval: 10s
+       timeout: 5s
+-      retries: 3
+\ No newline at end of file
++      retries: 3
++
++  notifications-worker:
++    build: .
++    image: paylink-api:${PAYLINK_TAG:-local}
++    container_name: paylink-notifications-worker
++    command: ["python", "-m", "broker.worker", "notifications"]
++    restart: unless-stopped
++    environment:
++      REDIS_URL: redis://redis:6379/0
++      DATABASE_URL: postgresql://paylink:paylink_dev_password@db:5432/paylink_db
++      CONTACTS_FILE: /app/contacts.json
++      # Without *_GATEWAY_URL the worker logs messages instead of calling a provider.
++      # SMS_GATEWAY_URL: https://sms-provider.example/send
++      # SMS_GATEWAY_KEY: change-me
++    volumes:
++      - ./deploy/contacts.example.json:/app/contacts.json:ro
++    depends_on:
++      db:
++        condition: service_healthy
++      redis:
++        condition: service_healthy
++    healthcheck:
++      test: ["CMD", "python", "-m", "broker.worker", "--healthcheck"]
++      interval: 15s
++      timeout: 5s
++      retries: 3
++      start_period: 20s
++
++  reconciliation-worker:
++    build: .
++    image: paylink-api:${PAYLINK_TAG:-local}
++    container_name: paylink-reconciliation-worker
++    command: ["python", "-m", "broker.worker", "reconciliation"]
++    restart: unless-stopped
++    environment:
++      REDIS_URL: redis://redis:6379/0
++      SETTLEMENT_INBOX: /data/settlement-inbox
++      REPORTS_DIR: /data/reports
++      # Settings read by Moamen's Django payments module (paylink/settings.py)
++      POSTGRES_HOST: db
++      POSTGRES_DB: paylink_db
++      POSTGRES_USER: paylink
++      POSTGRES_PASSWORD: paylink_dev_password
++    volumes:
++      - ./deploy/settlement-inbox:/data/settlement-inbox
++      - reconciliation-reports:/data/reports
++    depends_on:
++      db:
++        condition: service_healthy
++      redis:
++        condition: service_healthy
++    healthcheck:
++      test: ["CMD", "python", "-m", "broker.worker", "--healthcheck"]
++      interval: 15s
++      timeout: 5s
++      retries: 3
++      start_period: 30s
++
++volumes:
++  redis-data:
++  reconciliation-reports:
+diff --git a/modules/moamen/payments/payments/container.py b/modules/moamen/payments/payments/container.py
+index c14bab1..66fc2bd 100644
+--- a/modules/moamen/payments/payments/container.py
++++ b/modules/moamen/payments/payments/container.py
+@@ -1,6 +1,7 @@
+ """Composition root: the only place that knows which adapter implements which port.
+ Replace the fakes with the teammates' real adapters (Wallet, Fees, Fraud, Biller factory, Broker) as they merge."""
+ from audit.adapter import DjangoAuditAdapter
++from broker.publisher import build_publisher
+ from payments.adapters import fakes
+ from payments.adapters.django_repo import DjangoPaymentRepository
+ from payments.domain.service import PaymentService
+@@ -14,7 +15,7 @@ def build_payment_service() -> PaymentService:
+         fraud=fakes.FakeFraud(),           # TODO Mohamed: fraud.adapter.FraudChainAdapter()
+         billers=lambda _service_id: fakes.FakeBiller(wallet),  # TODO Arwa: billers.factory.get_adapter
+         audit=DjangoAuditAdapter(),
+-        events=fakes.FakeEvents(),         # TODO Ahmed: broker publisher
++        events=build_publisher(),          # Ahmed: Redis Streams when REDIS_URL is set, else in-process
+         scheduler=fakes.FakeScheduler())   # TODO Arwa/Ahmed: Celery scheduler
+ 
+ 
+diff --git a/requirements.txt b/requirements.txt
+index 6d89bff..9b18dfb 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -5,4 +5,8 @@ psycopg2-binary==2.9.10
+ alembic==1.14.0
+ pytest==8.3.3
+ httpx==0.27.2
+-ruff==0.7.3
+\ No newline at end of file
++ruff==0.7.3
++redis==8.2.0
++tzdata==2026.6
++pytest-cov==7.1.0
++fakeredis==2.41.0
+diff --git a/scripts/deploy-local.sh b/scripts/deploy-local.sh
+new file mode 100755
+index 0000000..0407503
+--- /dev/null
++++ b/scripts/deploy-local.sh
+@@ -0,0 +1,44 @@
++#!/usr/bin/env bash
++# Local deployment with automatic rollback.
++#   scripts/deploy-local.sh [tag]      tag defaults to $GITHUB_SHA or the current git commit
++# Steps: build tagged image -> docker compose up -d -> wait for /health and container health ->
++# on failure bring the previous good version back (docker compose up --no-build) and exit 1.
++set -euo pipefail
++cd "$(dirname "$0")/.."
++# shellcheck source=scripts/lib-deploy.sh
++source scripts/lib-deploy.sh
++
++TAG="${1:-${GITHUB_SHA:-$(git rev-parse HEAD)}}"
++TAG="${TAG:0:12}"
++PREV="$(read_tag last-good-tag)"
++echo "Deploying paylink-api:$TAG (previous good version: ${PREV:-none})"
++
++export PAYLINK_TAG="$TAG"
++docker compose build
++docker compose up -d --remove-orphans
++
++if wait_healthy; then
++  if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then
++    echo "$PREV" > "$STATE_DIR/previous-tag"
++  fi
++  echo "$TAG" > "$STATE_DIR/last-good-tag"
++  prune_images
++  echo "Deployed $TAG: /health OK and all containers healthy."
++  exit 0
++fi
++
++echo "Health check FAILED for $TAG." >&2
++docker compose logs --tail 50 "${SERVICES[@]}" || true
++if [ -n "$PREV" ] && [ "$PREV" != "$TAG" ]; then
++  echo "Rolling back to $PREV ..." >&2
++  export PAYLINK_TAG="$PREV"
++  docker compose up -d --no-build --remove-orphans
++  if wait_healthy; then
++    echo "Rolled back to $PREV (service is healthy). The failed deploy still needs a fix." >&2
++  else
++    echo "ROLLBACK FAILED: $PREV is not healthy either. Manual action needed." >&2
++  fi
++else
++  echo "No previous good version recorded: nothing to roll back to." >&2
++fi
++exit 1
+diff --git a/scripts/lib-deploy.sh b/scripts/lib-deploy.sh
+new file mode 100755
+index 0000000..d86cf2d
+--- /dev/null
++++ b/scripts/lib-deploy.sh
+@@ -0,0 +1,38 @@
++#!/usr/bin/env bash
++# Shared helpers for deploy-local.sh and rollback-local.sh (sourced, not executed).
++STATE_DIR="${STATE_DIR:-.deploy}"
++HEALTH_URL="${HEALTH_URL:-http://localhost:8000/health}"
++HEALTH_RETRIES="${HEALTH_RETRIES:-30}"
++HEALTH_INTERVAL="${HEALTH_INTERVAL:-2}"
++CONTAINERS=(paylink-api paylink-notifications-worker paylink-reconciliation-worker)
++# shellcheck disable=SC2034  # used by deploy-local.sh
++SERVICES=(api notifications-worker reconciliation-worker)
++mkdir -p "$STATE_DIR"
++
++# /health answers AND every container reports "healthy" (api + both workers).
++healthy() {
++  curl -fsS --max-time 5 "$HEALTH_URL" >/dev/null || return 1
++  local c
++  for c in "${CONTAINERS[@]}"; do
++    [ "$(docker inspect -f '{{.State.Health.Status}}' "$c" 2>/dev/null)" = "healthy" ] || return 1
++  done
++}
++
++wait_healthy() {
++  local i
++  for ((i = 1; i <= HEALTH_RETRIES; i++)); do
++    if healthy; then return 0; fi
++    sleep "$HEALTH_INTERVAL"
++  done
++  return 1
++}
++
++read_tag() { cat "$STATE_DIR/$1" 2>/dev/null || true; }
++
++# Keep the 3 newest paylink-api images (never the last-good / previous ones): rollback needs them.
++prune_images() {
++  local keep_a keep_b
++  keep_a="$(read_tag last-good-tag)"; keep_b="$(read_tag previous-tag)"
++  docker images paylink-api --format '{{.Tag}}' | grep -vE '^(local|<none>)$' | tail -n +4 \
++    | grep -vxF -e "$keep_a" -e "$keep_b" | xargs -r -I{} docker rmi "paylink-api:{}" || true
++}
+diff --git a/scripts/rollback-local.sh b/scripts/rollback-local.sh
+new file mode 100755
+index 0000000..90e6222
+--- /dev/null
++++ b/scripts/rollback-local.sh
+@@ -0,0 +1,31 @@
++#!/usr/bin/env bash
++# Manual rollback.  scripts/rollback-local.sh [tag]   (default: the previous good tag)
++set -euo pipefail
++cd "$(dirname "$0")/.."
++# shellcheck source=scripts/lib-deploy.sh
++source scripts/lib-deploy.sh
++
++CURRENT="$(read_tag last-good-tag)"
++TARGET="${1:-$(read_tag previous-tag)}"
++if [ -z "$TARGET" ]; then
++  echo "No tag given and no previous version recorded in $STATE_DIR/previous-tag." >&2
++  exit 2
++fi
++if ! docker image inspect "paylink-api:$TARGET" >/dev/null 2>&1; then
++  echo "Image paylink-api:$TARGET does not exist locally; cannot roll back to it." >&2
++  exit 2
++fi
++
++echo "Rolling back from ${CURRENT:-unknown} to $TARGET"
++export PAYLINK_TAG="$TARGET"
++docker compose up -d --no-build --remove-orphans
++if wait_healthy; then
++  if [ -n "$CURRENT" ] && [ "$CURRENT" != "$TARGET" ]; then
++    echo "$CURRENT" > "$STATE_DIR/previous-tag"
++  fi
++  echo "$TARGET" > "$STATE_DIR/last-good-tag"
++  echo "Rollback to $TARGET done: /health OK."
++else
++  echo "Rollback target $TARGET is not healthy." >&2
++  exit 1
++fi
+diff --git a/tests/test_deploy_scripts.py b/tests/test_deploy_scripts.py
+new file mode 100644
+index 0000000..c70c4a2
+--- /dev/null
++++ b/tests/test_deploy_scripts.py
+@@ -0,0 +1,100 @@
++"""Deploy / rollback scripts run against fake `docker` and `curl` commands (no Docker needed).
++The fake reports "unhealthy" for the tag in FAKE_BAD_TAG, so we can test the rollback path."""
++import os
++import shutil
++import stat
++import subprocess
++import tempfile
++import unittest
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent.parent
++
++FAKE_DOCKER = """#!/usr/bin/env bash
++echo "docker $*" >> "$FAKE_LOG"
++case "$1" in
++  inspect) [ "$PAYLINK_TAG" = "$FAKE_BAD_TAG" ] && echo unhealthy || echo healthy ;;
++  image) [ "$2" = inspect ] && [[ " $FAKE_IMAGES " == *" ${3#paylink-api:} "* ]] || exit 1 ;;
++  images) printf '%s\\n' $FAKE_IMAGES ;;
++esac
++exit 0
++"""
++FAKE_CURL = """#!/usr/bin/env bash
++[ "$PAYLINK_TAG" = "$FAKE_BAD_TAG" ] && exit 22
++exit 0
++"""
++
++
++@unittest.skipUnless(shutil.which("bash"), "bash is required")
++class DeployScriptsTest(unittest.TestCase):
++    def setUp(self):
++        self.tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(self.tmp.cleanup)
++        bin_dir = Path(self.tmp.name) / "bin"
++        bin_dir.mkdir()
++        for name, body in (("docker", FAKE_DOCKER), ("curl", FAKE_CURL)):
++            path = bin_dir / name
++            path.write_text(body)
++            path.chmod(path.stat().st_mode | stat.S_IEXEC)
++        self.log = Path(self.tmp.name) / "docker.log"
++        self.state = Path(self.tmp.name) / "state"
++        self.env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
++                    "FAKE_LOG": str(self.log), "STATE_DIR": str(self.state),
++                    "HEALTH_RETRIES": "2", "HEALTH_INTERVAL": "0", "FAKE_BAD_TAG": "",
++                    "FAKE_IMAGES": "bbb222 aaa111"}
++
++    def run_script(self, script, *args, **env):
++        return subprocess.run(["bash", str(ROOT / "scripts" / script), *args], cwd=ROOT,
++                              env={**self.env, **env}, capture_output=True, text=True)
++
++    def tag(self, name):
++        path = self.state / name
++        return path.read_text().strip() if path.exists() else None
++
++    def calls(self):
++        return self.log.read_text().splitlines() if self.log.exists() else []
++
++    def test_successful_deploy_builds_starts_and_records_the_tag(self):
++        r = self.run_script("deploy-local.sh", "aaa111")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertIn("docker compose build", self.calls())
++        self.assertTrue(any(c.startswith("docker compose up -d") for c in self.calls()))
++        self.assertEqual((self.tag("last-good-tag"), self.tag("previous-tag")), ("aaa111", None))
++
++    def test_second_deploy_keeps_the_previous_good_tag_for_rollback(self):
++        self.run_script("deploy-local.sh", "aaa111")
++        self.run_script("deploy-local.sh", "bbb222")
++        self.assertEqual((self.tag("last-good-tag"), self.tag("previous-tag")),
++                         ("bbb222", "aaa111"))
++
++    def test_failed_health_check_rolls_back_automatically_and_exits_non_zero(self):
++        self.run_script("deploy-local.sh", "aaa111")
++        self.log.write_text("")
++        r = self.run_script("deploy-local.sh", "bad999", FAKE_BAD_TAG="bad999")
++        self.assertEqual(r.returncode, 1)
++        self.assertIn("Rolling back to aaa111", r.stderr)
++        self.assertIn("docker compose up -d --no-build --remove-orphans", self.calls())
++        self.assertEqual(self.tag("last-good-tag"), "aaa111")        # bad tag never recorded
++
++    def test_first_deploy_failing_has_nothing_to_roll_back_to(self):
++        r = self.run_script("deploy-local.sh", "bad999", FAKE_BAD_TAG="bad999")
++        self.assertEqual(r.returncode, 1)
++        self.assertIn("nothing to roll back to", r.stderr)
++        self.assertIsNone(self.tag("last-good-tag"))
++
++    def test_manual_rollback_goes_to_previous_tag_and_swaps_the_records(self):
++        self.run_script("deploy-local.sh", "aaa111")
++        self.run_script("deploy-local.sh", "bbb222")
++        r = self.run_script("rollback-local.sh")
++        self.assertEqual(r.returncode, 0, r.stderr)
++        self.assertEqual((self.tag("last-good-tag"), self.tag("previous-tag")),
++                         ("aaa111", "bbb222"))
++
++    def test_rollback_refuses_a_tag_whose_image_is_gone(self):
++        r = self.run_script("rollback-local.sh", "zzz000")
++        self.assertEqual(r.returncode, 2)
++        self.assertIn("does not exist locally", r.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.43.0
+

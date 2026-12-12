@@ -1,0 +1,761 @@
+From 2a1cbb6a02ab1960f3051283433c58d19c81dd02 Mon Sep 17 00:00:00 2001
+From: "Ahmed (Student 4)" <student4@example.com>
+Date: Sat, 12 Dec 2026 16:49:41 +0000
+Subject: [PATCH 07/10] feat(broker,notifications,reconciliation): Redis
+ Streams transport + DLQ, resilient publisher, SQL repo, HTTP gateway,
+ settlement inbox/alerts, worker (GREEN)
+
+Finding: a hand-built redis.Redis client kept redis-py's retry/backoff (~4 s to fail), so the
+publisher uses the redis_client() factory; the test now covers the factory.
+
+AI-assisted: implementation drafted with Claude, reviewed by Student 4.
+---
+ modules/ahmed/broker/publisher.py             |  53 +++++++++
+ modules/ahmed/broker/redis_streams.py         | 107 ++++++++++++++++++
+ modules/ahmed/broker/tests/test_publisher.py  |   7 +-
+ modules/ahmed/broker/tests/test_worker.py     |   2 +-
+ modules/ahmed/broker/worker.py                |  83 ++++++++++++++
+ .../ahmed/notifications/adapters/contacts.py  |  37 ++++++
+ .../notifications/adapters/http_sender.py     |  25 ++++
+ .../notifications/adapters/log_sender.py      |  16 +++
+ .../ahmed/notifications/adapters/sql_repo.py  | 104 +++++++++++++++++
+ modules/ahmed/notifications/container.py      |  51 +++++++++
+ .../ahmed/reconciliation/adapters/alerts.py   |  33 ++++++
+ .../reconciliation/adapters/report_store.py   |  37 ++++++
+ modules/ahmed/reconciliation/consumer.py      |  67 +++++++++++
+ 13 files changed, 616 insertions(+), 6 deletions(-)
+ create mode 100644 modules/ahmed/broker/publisher.py
+ create mode 100644 modules/ahmed/broker/redis_streams.py
+ create mode 100644 modules/ahmed/broker/worker.py
+ create mode 100644 modules/ahmed/notifications/adapters/contacts.py
+ create mode 100644 modules/ahmed/notifications/adapters/http_sender.py
+ create mode 100644 modules/ahmed/notifications/adapters/log_sender.py
+ create mode 100644 modules/ahmed/notifications/adapters/sql_repo.py
+ create mode 100644 modules/ahmed/notifications/container.py
+ create mode 100644 modules/ahmed/reconciliation/adapters/alerts.py
+ create mode 100644 modules/ahmed/reconciliation/adapters/report_store.py
+ create mode 100644 modules/ahmed/reconciliation/consumer.py
+
+diff --git a/modules/ahmed/broker/publisher.py b/modules/ahmed/broker/publisher.py
+new file mode 100644
+index 0000000..d00431f
+--- /dev/null
++++ b/modules/ahmed/broker/publisher.py
+@@ -0,0 +1,53 @@
++import logging
++import os
++from collections import deque
++from typing import Callable, Optional
++
++from broker.in_process import InProcessEventBus
++from broker.redis_streams import RedisStreamsPublisher, redis_client
++
++log = logging.getLogger("paylink.broker")
++
++
++class ResilientPublisher:
++    """Wraps a publisher so that a broker outage can never fail a payment (hard case 5 idea,
++    applied to the transport). Events that cannot be sent are kept in a bounded buffer and re-sent
++    in order on the next publish/flush. Limit: the buffer lives in memory, so a process crash
++    during an outage loses it; ADR-004 plans a transactional outbox for that."""
++
++    def __init__(self, inner, max_pending: int = 1000):
++        self.inner, self.max_pending = inner, max_pending
++        self.pending: deque = deque()
++        self.dropped = 0
++
++    def publish(self, name: str, payload: dict) -> None:
++        if len(self.pending) >= self.max_pending:
++            self.pending.popleft()
++            self.dropped += 1
++            log.error("event buffer full, dropped oldest event (total dropped: %s)",
++                      self.dropped)
++        self.pending.append((name, payload))
++        self.flush()
++
++    def flush(self) -> int:
++        sent = 0
++        while self.pending:
++            name, payload = self.pending[0]
++            try:
++                self.inner.publish(name, payload)
++            except Exception as exc:
++                log.warning("broker unavailable, %s event(s) buffered: %r", len(self.pending), exc)
++                break
++            self.pending.popleft()
++            sent += 1
++        return sent
++
++
++def build_publisher(env: Optional[dict] = None, client_factory: Optional[Callable] = None):
++    """Composition helper for payments/container.py. No REDIS_URL => in-process bus (tests, dev)."""
++    env = os.environ if env is None else env
++    url = env.get("REDIS_URL")
++    if not url:
++        return InProcessEventBus()
++    client = (client_factory or redis_client)(url)
++    return ResilientPublisher(RedisStreamsPublisher(client))
+diff --git a/modules/ahmed/broker/redis_streams.py b/modules/ahmed/broker/redis_streams.py
+new file mode 100644
+index 0000000..ac7d17f
+--- /dev/null
++++ b/modules/ahmed/broker/redis_streams.py
+@@ -0,0 +1,107 @@
++"""Redis Streams transport (ADR-004). One stream, one consumer group per module, so every module
++gets its own copy of every event (Observer across processes).
++
++Delivery is at-least-once: a message is acknowledged only after its handler succeeds, a failed
++one stays pending and is re-claimed after `min_idle_ms`, and after `max_deliveries` failures it
++is parked in the dead-letter stream. Handlers must therefore be idempotent."""
++import logging
++from typing import Callable, Optional
++
++import redis
++
++from broker.events import Event
++
++log = logging.getLogger("paylink.broker")
++
++STREAM = "paylink.events"
++DLQ = "paylink.events.dlq"
++
++
++class RedisStreamsPublisher:
++    """Same `publish(name, payload)` signature as EventBusPort. `client` must be created with
++    decode_responses=True and short socket timeouts so a slow Redis cannot stall a payment."""
++
++    def __init__(self, client, stream: str = STREAM, maxlen: int = 100_000):
++        self.client, self.stream, self.maxlen = client, stream, maxlen
++
++    def publish(self, name: str, payload: dict) -> str:
++        event = Event(name, payload)
++        return self.client.xadd(self.stream, event.to_fields(), maxlen=self.maxlen,
++                                approximate=True)
++
++
++class RedisStreamsConsumer:
++    def __init__(self, client, group: str, consumer: str, handlers: dict[str, Callable],
++                 stream: str = STREAM, dlq: str = DLQ, max_deliveries: int = 5,
++                 min_idle_ms: int = 30_000, batch: int = 10, start_id: str = "0"):
++        self.client, self.group, self.consumer = client, group, consumer
++        self.handlers, self.stream, self.dlq = handlers, stream, dlq
++        self.max_deliveries, self.min_idle_ms, self.batch = max_deliveries, min_idle_ms, batch
++        self.start_id = start_id
++
++    def ensure_group(self) -> None:
++        try:
++            self.client.xgroup_create(self.stream, self.group, id=self.start_id, mkstream=True)
++        except redis.exceptions.ResponseError as exc:
++            if "BUSYGROUP" not in str(exc):
++                raise
++
++    def poll_once(self, block_ms: int = 0) -> int:
++        """Re-claim stale pending messages, read new ones, handle them. Returns how many
++        messages were looked at (handled, parked or left pending)."""
++        entries = self._reclaim() + self._read_new(block_ms)
++        for message_id, fields in entries:
++            self._handle(message_id, fields or {})
++        return len(entries)
++
++    # ---- reading ----------------------------------------------------------------------
++    def _reclaim(self) -> list:
++        result = self.client.xautoclaim(self.stream, self.group, self.consumer,
++                                        min_idle_time=self.min_idle_ms, start_id="0-0",
++                                        count=self.batch)
++        return list(result[1])           # [next_start_id, entries(, deleted_ids)]
++
++    def _read_new(self, block_ms: int) -> list:
++        reply = self.client.xreadgroup(self.group, self.consumer, {self.stream: ">"},
++                                       count=self.batch, block=block_ms or None)
++        return [entry for _stream, entries in (reply or []) for entry in entries]
++
++    # ---- handling ---------------------------------------------------------------------
++    def _handle(self, message_id: str, fields: dict) -> None:
++        try:
++            event = Event.from_fields(fields)
++        except (KeyError, ValueError, TypeError) as exc:
++            self._dead_letter(message_id, fields, f"malformed entry: {exc!r}")
++            return
++        handler = self.handlers.get(event.name)
++        if handler is not None:
++            try:
++                handler(event)
++            except Exception as exc:     # stays pending => retried; parked after max_deliveries
++                delivered = self._times_delivered(message_id)
++                log.warning("%s: %s failed (delivery %s/%s): %r", self.group, event.name,
++                            delivered, self.max_deliveries, exc)
++                if delivered >= self.max_deliveries:
++                    self._dead_letter(message_id, fields, f"{type(exc).__name__}: {exc}")
++                return
++        self.client.xack(self.stream, self.group, message_id)
++
++    def _times_delivered(self, message_id: str) -> int:
++        rows = self.client.xpending_range(self.stream, self.group, min=message_id,
++                                          max=message_id, count=1)
++        return rows[0]["times_delivered"] if rows else 1
++
++    def _dead_letter(self, message_id: str, fields: dict, error: str) -> None:
++        parked = {str(k): str(v) for k, v in fields.items()}
++        parked.update(error=error[:500], group=self.group, original_id=message_id)
++        self.client.xadd(self.dlq, parked)
++        self.client.xack(self.stream, self.group, message_id)
++        log.error("%s: message %s moved to %s: %s", self.group, message_id, self.dlq, error)
++
++
++def redis_client(url: str, timeout: Optional[float] = 1.0):
++    """Client for publishers. Short timeouts: the payment path must not wait for Redis.
++    Always build it through this factory: a hand-made redis.Redis(...) keeps redis-py's default
++    retry/backoff and took ~4 s to fail against a dead server in our test."""
++    return redis.Redis.from_url(url, decode_responses=True, socket_connect_timeout=timeout,
++                                socket_timeout=timeout)
+diff --git a/modules/ahmed/broker/tests/test_publisher.py b/modules/ahmed/broker/tests/test_publisher.py
+index 5598f6a..b03084f 100644
+--- a/modules/ahmed/broker/tests/test_publisher.py
++++ b/modules/ahmed/broker/tests/test_publisher.py
+@@ -3,11 +3,10 @@ import unittest
+ from decimal import Decimal
+ 
+ import fakeredis
+-import redis
+ 
+ from broker.in_process import InProcessEventBus
+ from broker.publisher import ResilientPublisher, build_publisher
+-from broker.redis_streams import STREAM, RedisStreamsPublisher
++from broker.redis_streams import STREAM, RedisStreamsPublisher, redis_client
+ from payments.adapters.fakes import (
+     FakeAudit,
+     FakeBiller,
+@@ -64,9 +63,7 @@ class ResilientPublisherTest(unittest.TestCase):
+         self.assertEqual((len(pub.pending), pub.dropped), (2, 3))
+ 
+     def test_unreachable_redis_is_fast_and_silent(self):
+-        client = redis.Redis(host="127.0.0.1", port=1, socket_connect_timeout=0.2,
+-                             socket_timeout=0.2, decode_responses=True)
+-        pub = ResilientPublisher(RedisStreamsPublisher(client))
++        pub = ResilientPublisher(RedisStreamsPublisher(redis_client("redis://127.0.0.1:1/0", 0.2)))
+         started = time.monotonic()
+         pub.publish("PaymentCompleted", {"reference": "PAY-1"})
+         self.assertLess(time.monotonic() - started, 2)
+diff --git a/modules/ahmed/broker/tests/test_worker.py b/modules/ahmed/broker/tests/test_worker.py
+index f35f867..eb39a2e 100644
+--- a/modules/ahmed/broker/tests/test_worker.py
++++ b/modules/ahmed/broker/tests/test_worker.py
+@@ -65,7 +65,7 @@ class NotificationsWorkerEndToEndTest(unittest.TestCase):
+             json.dump({customer: {"phone": "+201000000001", "locale": "ar"}}, open(contacts, "w"))
+             env = {"DATABASE_URL": f"sqlite:///{d}/n.db", "CONTACTS_FILE": contacts,
+                    "HEARTBEAT_FILE": os.path.join(d, "beat")}
+-            worker, service = build_notifications_worker(env, redis_client=client)
++            worker, service = build_notifications_worker(env, client)
+             RedisStreamsPublisher(client).publish(PAYMENT_COMPLETED, {
+                 "reference": "PAY-2026-X", "customer_id": customer, "state": "Completed",
+                 "total": "352.50", "reason": ""})
+diff --git a/modules/ahmed/broker/worker.py b/modules/ahmed/broker/worker.py
+new file mode 100644
+index 0000000..5efcc75
+--- /dev/null
++++ b/modules/ahmed/broker/worker.py
+@@ -0,0 +1,83 @@
++"""Long-running worker process: `python -m broker.worker notifications|reconciliation`.
++Healthcheck for Docker: `python -m broker.worker --healthcheck`."""
++import logging
++import os
++import signal
++import sys
++import time
++from pathlib import Path
++from typing import Callable, Optional, Sequence
++
++log = logging.getLogger("paylink.worker")
++DEFAULT_HEARTBEAT = "/tmp/worker.heartbeat"
++
++
++class Worker:
++    def __init__(self, poll: Callable[[], int], ticks: Sequence[Callable] = (),
++                 heartbeat_path: Optional[str] = None, sleep: Callable = time.sleep,
++                 error_backoff: float = 2.0):
++        self.poll, self.ticks, self.heartbeat_path = poll, list(ticks), heartbeat_path
++        self.sleep, self.error_backoff = sleep, error_backoff
++        self._stopped = False
++
++    def run_once(self) -> int:
++        try:
++            handled = self.poll()
++        except Exception:                      # broker down: keep the process alive, back off
++            log.exception("poll failed, backing off %.1fs", self.error_backoff)
++            self.sleep(self.error_backoff)
++            handled = 0
++            healthy = False
++        else:
++            healthy = True
++        for tick in self.ticks:                # periodic jobs (retries, inbox scan)
++            try:
++                tick()
++            except Exception:
++                log.exception("tick %s failed", getattr(tick, "__qualname__", tick))
++        if healthy and self.heartbeat_path:
++            Path(self.heartbeat_path).touch()
++        return handled
++
++    def stop(self, *_args) -> None:
++        self._stopped = True
++
++    def run_forever(self, install_signal_handlers: bool = True) -> None:
++        if install_signal_handlers:
++            signal.signal(signal.SIGTERM, self.stop)
++            signal.signal(signal.SIGINT, self.stop)
++        while not self._stopped:
++            self.run_once()
++        log.info("worker stopped")
++
++
++def is_healthy(heartbeat_path: str, max_age_seconds: float = 60) -> bool:
++    try:
++        return time.time() - os.path.getmtime(heartbeat_path) <= max_age_seconds
++    except OSError:
++        return False
++
++
++def main(argv: Optional[list] = None) -> int:
++    argv = sys.argv[1:] if argv is None else argv
++    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
++                        format="%(asctime)s %(levelname)s %(name)s %(message)s")
++    heartbeat = os.environ.get("HEARTBEAT_FILE", DEFAULT_HEARTBEAT)
++    if argv == ["--healthcheck"]:
++        return 0 if is_healthy(heartbeat) else 1
++    if len(argv) != 1 or argv[0] not in ("notifications", "reconciliation"):
++        print("usage: python -m broker.worker notifications|reconciliation|--healthcheck")
++        return 2
++    if argv[0] == "notifications":
++        from notifications.container import build_notifications_worker
++        worker, _ = build_notifications_worker(dict(os.environ))
++    else:
++        from reconciliation.container import build_reconciliation_worker
++        worker, _ = build_reconciliation_worker(dict(os.environ))
++    log.info("%s worker started", argv[0])
++    worker.run_forever()
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/modules/ahmed/notifications/adapters/contacts.py b/modules/ahmed/notifications/adapters/contacts.py
+new file mode 100644
+index 0000000..003b7f2
+--- /dev/null
++++ b/modules/ahmed/notifications/adapters/contacts.py
+@@ -0,0 +1,37 @@
++import json
++import logging
++from pathlib import Path
++from typing import Optional
++from uuid import UUID
++
++from notifications.domain.models import Contact
++
++log = logging.getLogger("paylink.notifications")
++
++
++class JsonContactDirectory:
++    """Local/demo contact book: {"<customer uuid>": {"phone", "email", "push_token", "locale"}}.
++    TODO Student 1: replace with an adapter over the Accounts module."""
++
++    def __init__(self, path: str):
++        self.path = Path(path)
++        self._mtime, self._data = None, {}
++
++    def _load(self) -> None:
++        try:
++            mtime = self.path.stat().st_mtime
++        except OSError:
++            if self._mtime is not None or not self._data:
++                log.warning("contacts file %s not found: nothing can be addressed", self.path)
++            self._mtime, self._data = None, {}
++            return
++        if mtime != self._mtime:
++            self._data, self._mtime = json.loads(self.path.read_text()), mtime
++
++    def get(self, customer_id: UUID) -> Optional[Contact]:
++        self._load()
++        row = self._data.get(str(customer_id))
++        if not row:
++            return None
++        return Contact(phone=row.get("phone"), email=row.get("email"),
++                       push_token=row.get("push_token"), locale=row.get("locale", "en"))
+diff --git a/modules/ahmed/notifications/adapters/http_sender.py b/modules/ahmed/notifications/adapters/http_sender.py
+new file mode 100644
+index 0000000..a256f2d
+--- /dev/null
++++ b/modules/ahmed/notifications/adapters/http_sender.py
+@@ -0,0 +1,25 @@
++import httpx
++
++from notifications.domain.models import Channel
++from notifications.domain.ports import DeliveryError
++
++
++class HttpGatewaySender:
++    """Generic REST gateway (SMS, push or email provider). Every failure, including timeouts and
++    4xx/5xx answers, becomes DeliveryError so the service can retry it."""
++
++    def __init__(self, channel: Channel, url: str, api_key: str = "", timeout: float = 5.0,
++                 client: httpx.Client = None):
++        self.channel, self.url, self.api_key, self.timeout = channel, url, api_key, timeout
++        self.client = client or httpx.Client()
++
++    def send(self, recipient: str, subject: str, body: str) -> None:
++        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
++        try:
++            response = self.client.post(
++                self.url, json={"to": recipient, "subject": subject, "message": body},
++                headers=headers, timeout=self.timeout)
++        except httpx.HTTPError as exc:
++            raise DeliveryError(f"{type(exc).__name__}: {exc}") from exc
++        if not response.is_success:
++            raise DeliveryError(f"gateway answered HTTP {response.status_code}")
+diff --git a/modules/ahmed/notifications/adapters/log_sender.py b/modules/ahmed/notifications/adapters/log_sender.py
+new file mode 100644
+index 0000000..1b74171
+--- /dev/null
++++ b/modules/ahmed/notifications/adapters/log_sender.py
+@@ -0,0 +1,16 @@
++import logging
++
++from notifications.domain.models import Channel
++
++log = logging.getLogger("paylink.notifications.gateway")
++
++
++class LogSender:
++    """Development gateway: writes the message to the log instead of calling a provider."""
++
++    def __init__(self, channel: Channel):
++        self.channel = channel
++
++    def send(self, recipient: str, subject: str, body: str) -> None:
++        log.info("[%s] to=***%s subject=%r body=%r", self.channel.value, recipient[-3:],
++                 subject, body)
+diff --git a/modules/ahmed/notifications/adapters/sql_repo.py b/modules/ahmed/notifications/adapters/sql_repo.py
+new file mode 100644
+index 0000000..bbd8c43
+--- /dev/null
++++ b/modules/ahmed/notifications/adapters/sql_repo.py
+@@ -0,0 +1,104 @@
++"""Durable notification store (SQLAlchemy): PostgreSQL in Docker (DATABASE_URL), SQLite in tests.
++Differences from docs/design/er-diagram.puml, on purpose: `reference` instead of a payment_id FK
++(the worker must not depend on the payments tables) and extra columns for dedup and retries."""
++from datetime import datetime, timezone
++
++from sqlalchemy import DateTime, Integer, String, Text, select
++from sqlalchemy.exc import IntegrityError
++from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
++from sqlalchemy.types import TypeDecorator
++
++from notifications.domain.models import Channel, Notification, Status
++
++
++class UTCDateTime(TypeDecorator):
++    """Always timezone-aware UTC in Python, even on SQLite which drops the zone."""
++    impl = DateTime(timezone=True)
++    cache_ok = True
++
++    def process_bind_param(self, value, dialect):
++        if value is None:
++            return None
++        return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).astimezone(
++            timezone.utc)
++
++    def process_result_value(self, value, dialect):
++        if value is None:
++            return None
++        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
++
++
++class Base(DeclarativeBase):
++    pass
++
++
++class NotificationRow(Base):
++    __tablename__ = "notifications"
++    id: Mapped[str] = mapped_column(String(32), primary_key=True)
++    dedup_key: Mapped[str] = mapped_column(String(160), unique=True)
++    event_name: Mapped[str] = mapped_column(String(50))
++    reference: Mapped[str] = mapped_column(String(64), index=True)
++    customer_id: Mapped[str] = mapped_column(String(64))
++    channel: Mapped[str] = mapped_column(String(20))
++    recipient: Mapped[str] = mapped_column(String(255))
++    subject: Mapped[str] = mapped_column(String(255), default="")
++    body: Mapped[str] = mapped_column(Text)
++    status: Mapped[str] = mapped_column(String(20), index=True)
++    retry_count: Mapped[int] = mapped_column(Integer, default=0)
++    last_error: Mapped[str] = mapped_column(Text, default="")
++    created_at: Mapped[datetime] = mapped_column(UTCDateTime)
++    delivered_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=True)
++    next_retry_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=True, index=True)
++
++
++_FIELDS = ("id", "dedup_key", "event_name", "reference", "customer_id", "recipient", "subject",
++           "body", "retry_count", "last_error", "created_at", "delivered_at", "next_retry_at")
++
++
++def _to_row(n: Notification) -> NotificationRow:
++    return NotificationRow(**{f: getattr(n, f) for f in _FIELDS}, channel=n.channel.value,
++                           status=n.status.value)
++
++
++def _to_entity(r: NotificationRow) -> Notification:
++    return Notification(**{f: getattr(r, f) for f in _FIELDS}, channel=Channel(r.channel),
++                        status=Status(r.status))
++
++
++class SqlNotificationRepository:
++    def __init__(self, engine):
++        Base.metadata.create_all(engine)     # TODO: Alembic migration when the schema stabilises
++        self._sessions = sessionmaker(engine, expire_on_commit=False)
++
++    def add_if_absent(self, n: Notification):
++        try:
++            with self._sessions.begin() as s:         # the unique dedup_key is the lock
++                s.add(_to_row(n))
++            return n, True
++        except IntegrityError:
++            with self._sessions() as s:
++                row = s.scalars(select(NotificationRow).where(
++                    NotificationRow.dedup_key == n.dedup_key)).one()
++                return _to_entity(row), False
++
++    def get(self, notification_id: str) -> Notification:
++        with self._sessions() as s:
++            return _to_entity(s.get(NotificationRow, notification_id))
++
++    def save(self, n: Notification) -> None:
++        with self._sessions.begin() as s:
++            s.merge(_to_row(n))
++
++    def due_for_retry(self, now: datetime) -> list[Notification]:
++        with self._sessions() as s:
++            rows = s.scalars(select(NotificationRow).where(
++                NotificationRow.status == Status.RETRYING.value,
++                NotificationRow.next_retry_at <= now).order_by(NotificationRow.next_retry_at))
++            return [_to_entity(r) for r in rows]
++
++    def by_reference(self, reference: str) -> list[Notification]:
++        with self._sessions() as s:
++            rows = s.scalars(select(NotificationRow).where(
++                NotificationRow.reference == reference).order_by(NotificationRow.created_at,
++                                                                 NotificationRow.channel))
++            return [_to_entity(r) for r in rows]
+diff --git a/modules/ahmed/notifications/container.py b/modules/ahmed/notifications/container.py
+new file mode 100644
+index 0000000..074ff2a
+--- /dev/null
++++ b/modules/ahmed/notifications/container.py
+@@ -0,0 +1,51 @@
++"""Composition root of the notifications worker. Everything comes from environment variables:
++REDIS_URL, DATABASE_URL, CONTACTS_FILE, {SMS,PUSH,EMAIL}_GATEWAY_URL / _GATEWAY_KEY,
++NOTIFY_MAX_RETRIES, NOTIFY_RETRY_DELAYS ("30,120,600"), HEARTBEAT_FILE, MAX_DELIVERIES."""
++from sqlalchemy import create_engine
++
++from broker.redis_streams import RedisStreamsConsumer, redis_client
++from broker.worker import DEFAULT_HEARTBEAT, Worker
++from notifications.adapters.contacts import JsonContactDirectory
++from notifications.adapters.http_sender import HttpGatewaySender
++from notifications.adapters.log_sender import LogSender
++from notifications.adapters.sql_repo import SqlNotificationRepository
++from notifications.consumer import handlers_for
++from notifications.domain.models import Channel
++from notifications.domain.service import NotificationConfig, NotificationService
++
++
++def _sender(channel: Channel, env: dict):
++    url = env.get(f"{channel.name}_GATEWAY_URL")
++    if not url:
++        return LogSender(channel)
++    return HttpGatewaySender(channel, url, env.get(f"{channel.name}_GATEWAY_KEY", ""),
++                             float(env.get("GATEWAY_TIMEOUT_SECONDS", 5)))
++
++
++def build_notification_service(env: dict, clock=None) -> NotificationService:
++    config = NotificationConfig(
++        max_retries=int(env.get("NOTIFY_MAX_RETRIES", 3)),
++        retry_delays_seconds=tuple(int(x) for x in env.get("NOTIFY_RETRY_DELAYS", "30,120,600")
++                                   .split(",")))
++    repo = SqlNotificationRepository(create_engine(env.get("DATABASE_URL",
++                                                           "sqlite:///notifications.db")))
++    contacts = JsonContactDirectory(env.get("CONTACTS_FILE", "contacts.json"))
++    return NotificationService(repo, {ch: _sender(ch, env) for ch in Channel}, contacts, config,
++                               clock=clock)
++
++
++def build_notifications_worker(env: dict, redis_client_=None):
++    return _build(env, redis_client_)
++
++
++def _build(env, client):
++    client = client or redis_client(env["REDIS_URL"], timeout=None)
++    service = build_notification_service(env)
++    consumer = RedisStreamsConsumer(
++        client, group="notifications", consumer=env.get("HOSTNAME", "notifications-1"),
++        handlers=handlers_for(service), max_deliveries=int(env.get("MAX_DELIVERIES", 5)),
++        min_idle_ms=int(env.get("MIN_IDLE_MS", 30_000)), start_id=env.get("STREAM_START_ID", "0"))
++    consumer.ensure_group()
++    worker = Worker(poll=lambda: consumer.poll_once(block_ms=1000), ticks=[service.retry_due],
++                    heartbeat_path=env.get("HEARTBEAT_FILE", DEFAULT_HEARTBEAT))
++    return worker, service
+diff --git a/modules/ahmed/reconciliation/adapters/alerts.py b/modules/ahmed/reconciliation/adapters/alerts.py
+new file mode 100644
+index 0000000..7e64be6
+--- /dev/null
++++ b/modules/ahmed/reconciliation/adapters/alerts.py
+@@ -0,0 +1,33 @@
++import logging
++
++from broker.events import CRITICAL_DISCREPANCY
++
++log = logging.getLogger("paylink.reconciliation")
++
++
++class LogAlertSink:
++    def raise_alert(self, d) -> None:
++        log.critical("%s biller=%s reference=%s paylink_state=%s file_status=%s: %s",
++                     d.kind.value, d.biller, d.reference, d.our_state, d.file_status, d.detail)
++
++
++class EventAlertSink:
++    """Publishes CriticalDiscrepancyDetected so other modules (support, ops email) can react."""
++
++    def __init__(self, publisher):
++        self.publisher = publisher
++
++    def raise_alert(self, d) -> None:
++        self.publisher.publish(CRITICAL_DISCREPANCY, d.to_dict())
++
++
++class CompositeAlertSink:
++    def __init__(self, *sinks):
++        self.sinks = sinks
++
++    def raise_alert(self, d) -> None:
++        for sink in self.sinks:
++            try:
++                sink.raise_alert(d)
++            except Exception:       # one broken channel must not hide the alert from the others
++                log.exception("alert sink %s failed", type(sink).__name__)
+diff --git a/modules/ahmed/reconciliation/adapters/report_store.py b/modules/ahmed/reconciliation/adapters/report_store.py
+new file mode 100644
+index 0000000..93b93fa
+--- /dev/null
++++ b/modules/ahmed/reconciliation/adapters/report_store.py
+@@ -0,0 +1,37 @@
++import json
++import os
++from datetime import date, datetime, timezone
++from pathlib import Path
++
++
++class FileReportStore:
++    """One JSON file per (biller, day, file checksum). The checksum makes a corrected file for the
++    same day a new report, and an identical file a no-op."""
++
++    def __init__(self, directory):
++        self.dir = Path(directory)
++        self.dir.mkdir(parents=True, exist_ok=True)
++
++    def _path(self, biller: str, day: date, checksum: str) -> Path:
++        return self.dir / f"reconciliation-{biller}-{day.isoformat()}-{checksum[:12]}.json"
++
++    def is_processed(self, biller: str, day: date, checksum: str) -> bool:
++        return self._path(biller, day, checksum).exists()
++
++    def save(self, report, checksum: str, source_file: str) -> Path:
++        return self._write(report.biller, report.date, checksum, {
++            **report.to_dict(), "status": "RECONCILED", "source_file": source_file})
++
++    def save_rejected(self, biller: str, day: date, checksum: str, source_file: str,
++                      reason: str) -> Path:
++        return self._write(biller, day, checksum, {
++            "biller": biller, "date": day.isoformat(), "status": "REJECTED", "reason": reason,
++            "source_file": source_file})
++
++    def _write(self, biller, day, checksum, data) -> Path:
++        data.update(checksum=checksum, processed_at=datetime.now(timezone.utc).isoformat())
++        path = self._path(biller, day, checksum)
++        tmp = path.with_suffix(".tmp")
++        tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
++        os.replace(tmp, path)             # atomic: a reader never sees half a report
++        return path
+diff --git a/modules/ahmed/reconciliation/consumer.py b/modules/ahmed/reconciliation/consumer.py
+new file mode 100644
+index 0000000..6f3b9f8
+--- /dev/null
++++ b/modules/ahmed/reconciliation/consumer.py
+@@ -0,0 +1,67 @@
++"""Event-driven reconciliation: SettlementFileReceived -> reconcile -> report (+ alerts)."""
++import hashlib
++import logging
++from datetime import date
++from pathlib import Path
++
++from broker.events import SETTLEMENT_FILE_RECEIVED, Event
++from reconciliation.domain.parser import (
++    SettlementFormatError,
++    parse_settlement_csv,
++    parse_settlement_filename,
++)
++
++log = logging.getLogger("paylink.reconciliation")
++
++
++class SettlementFileHandler:
++    def __init__(self, service, store):
++        self.service, self.store = service, store
++
++    def __call__(self, event: Event) -> None:
++        path, biller = Path(event.payload["path"]), event.payload["biller"]
++        day = date.fromisoformat(event.payload["date"])
++        raw = path.read_bytes()                 # FileNotFoundError => not acked, broker retries
++        checksum = hashlib.sha256(raw).hexdigest()
++        if self.store.is_processed(biller, day, checksum):
++            log.info("%s already reconciled, skipped", path.name)
++            return
++        try:
++            settlement = parse_settlement_csv(raw.decode("utf-8"), biller, day)
++        except (SettlementFormatError, UnicodeDecodeError) as exc:
++            log.error("settlement file %s rejected: %s", path.name, exc)
++            self.store.save_rejected(biller, day, checksum, path.name, str(exc))
++            return
++        report = self.service.reconcile(settlement)
++        self.store.save(report, checksum, path.name)
++        log.info("%s reconciled: matched=%s resolved=%s discrepancies=%s", path.name,
++                 report.matched, report.resolved_unknown, len(report.discrepancies))
++
++
++def handlers_for(handler: SettlementFileHandler) -> dict:
++    return {SETTLEMENT_FILE_RECEIVED: handler}
++
++
++class SettlementInbox:
++    """Looks for new settlement_<biller>_<YYYYMMDD>.csv files and announces each one on the bus."""
++
++    def __init__(self, directory, store, publisher):
++        self.dir, self.store, self.publisher = Path(directory), store, publisher
++        self._announced: set = set()
++
++    def scan_and_publish(self) -> int:
++        count = 0
++        for path in sorted(self.dir.glob("*.csv")):
++            parsed = parse_settlement_filename(path.name)
++            if not parsed:
++                continue
++            biller, day = parsed
++            checksum = hashlib.sha256(path.read_bytes()).hexdigest()
++            if (path.name, checksum) in self._announced or self.store.is_processed(
++                    biller, day, checksum):
++                continue
++            self.publisher.publish(SETTLEMENT_FILE_RECEIVED, {
++                "path": str(path), "biller": biller, "date": day.isoformat()})
++            self._announced.add((path.name, checksum))
++            count += 1
++        return count
+-- 
+2.43.0
+
