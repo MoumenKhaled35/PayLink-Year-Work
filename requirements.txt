@@ -5,4 +5,4 @@ psycopg2-binary==2.9.10
 alembic==1.14.0
 pytest==8.3.3
 httpx==0.27.2
-ruff==0.7.3
+ruff==0.7.3httpx>=0.27.0
