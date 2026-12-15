@@ -1,4 +1,4 @@
-"""Ports (hexagonal architecture). Other modules implement these; Payment Processing never imports them."""
+"""Ports for the hexagonal architecture and payment processing."""
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from decimal import Decimal
