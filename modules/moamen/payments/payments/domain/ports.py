@@ -87,8 +87,10 @@ class PaymentRepositoryPort(Protocol):
 Raises IdempotencyConflict when the same key has different content.
 """
     def locked(self, reference: str) -> AbstractContextManager:
-        """Context manager yielding the Payment under an exclusive lock; changes are saved on exit."""
+"""Yield the Payment under an exclusive lock.
 
+Changes are saved when the context exits.
+"""
     def get(self, reference: str) -> Payment: ...
 
 
