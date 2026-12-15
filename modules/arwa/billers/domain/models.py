@@ -43,9 +43,7 @@ class BillerPaymentRequest:
     bill_amount: Decimal
 
     def __post_init__(self) -> None:
-        if not isinstance(self.amount, Decimal) or not isinstance(
-            self.bill_amount, Decimal
-        ):
+        if not isinstance(self.amount, Decimal) or not isinstance(self.bill_amount, Decimal):
             raise TypeError("amount and bill_amount must be Decimal instances")
         if self.amount <= Decimal("0.00"):
             raise ValueError("amount must be greater than 0.00 EGP")

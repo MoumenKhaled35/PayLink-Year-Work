@@ -154,17 +154,13 @@ async def aquaco_inquiry(
     try:
         tree = ET.fromstring(raw_xml.decode("utf-8"))
     except ET.ParseError:
-        xml_err = _build_aquaco_xml(
-            {"Status": "ERROR", "ErrorCode": "ERR_MALFORMED_XML"}
-        )
+        xml_err = _build_aquaco_xml({"Status": "ERROR", "ErrorCode": "ERR_MALFORMED_XML"})
         return Response(content=xml_err, media_type="application/xml", status_code=400)
 
     account_id = (tree.findtext(".//AccountId") or "").strip()
     bill = MOCK_BILLS.get(account_id)
     if not bill or bill["biller"] != "AQUACO":
-        xml_err = _build_aquaco_xml(
-            {"Status": "ERROR", "ErrorCode": "ERR_SUBSCRIBER_NOT_FOUND"}
-        )
+        xml_err = _build_aquaco_xml({"Status": "ERROR", "ErrorCode": "ERR_SUBSCRIBER_NOT_FOUND"})
         return Response(content=xml_err, media_type="application/xml", status_code=404)
 
     xml_ok = _build_aquaco_xml(
@@ -192,9 +188,7 @@ async def aquaco_pay(
     try:
         tree = ET.fromstring(raw_xml.decode("utf-8"))
     except ET.ParseError:
-        xml_err = _build_aquaco_xml(
-            {"Status": "REFUSED", "ErrorCode": "ERR_MALFORMED_XML"}
-        )
+        xml_err = _build_aquaco_xml({"Status": "REFUSED", "ErrorCode": "ERR_MALFORMED_XML"})
         return Response(content=xml_err, media_type="application/xml", status_code=400)
 
     payment_ref = (tree.findtext(".//PaymentRef") or "").strip()
@@ -251,9 +245,7 @@ async def aquaco_query_status(request: Request) -> Response:
     payment_ref = (tree.findtext(".//PaymentRef") or "").strip()
     record = MOCK_TRANSACTIONS.get(payment_ref)
     if not record:
-        xml_not_found = _build_aquaco_xml(
-            {"Status": "NOT_FOUND", "PaymentRef": payment_ref}
-        )
+        xml_not_found = _build_aquaco_xml({"Status": "NOT_FOUND", "PaymentRef": payment_ref})
         return Response(content=xml_not_found, media_type="application/xml")
 
     payload = {"Status": record["status"], "PaymentRef": payment_ref}
@@ -340,7 +332,6 @@ async def topupnet_query_status(payment_ref: str) -> dict[str, Any]:
     if not record:
         return {"status": "NOT_FOUND", "payment_ref": payment_ref}
     return record
-
 
 
 # ---------------------------------------------------------------------------

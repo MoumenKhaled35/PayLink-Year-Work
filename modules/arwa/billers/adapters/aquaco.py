@@ -48,9 +48,7 @@ class AquaCoAdapter:
         account_identifier: str,
         service_type: str | None = None,
     ) -> BillerInquiryResult:
-        xml_body = self._build_soap_xml(
-            "InquiryRequest", {"AccountId": account_identifier}
-        )
+        xml_body = self._build_soap_xml("InquiryRequest", {"AccountId": account_identifier})
         url = f"{self.base_url}/mock/aquaco/soap/inquiry"
         response = self._client.post(
             url,
@@ -108,9 +106,7 @@ class AquaCoAdapter:
         return self._parse_xml_result(request.payment_ref, response.text)
 
     def query_status(self, payment_ref: str) -> BillerPaymentResult:
-        xml_body = self._build_soap_xml(
-            "StatusRequest", {"PaymentRef": payment_ref}
-        )
+        xml_body = self._build_soap_xml("StatusRequest", {"PaymentRef": payment_ref})
         url = f"{self.base_url}/mock/aquaco/soap/status"
         try:
             response = self._client.post(
@@ -127,9 +123,7 @@ class AquaCoAdapter:
 
         return self._parse_xml_result(payment_ref, response.text)
 
-    def _parse_xml_result(
-        self, payment_ref: str, xml_text: str
-    ) -> BillerPaymentResult:
+    def _parse_xml_result(self, payment_ref: str, xml_text: str) -> BillerPaymentResult:
         tree = ET.fromstring(xml_text)
         status = (tree.findtext(".//Status") or "").strip()
 

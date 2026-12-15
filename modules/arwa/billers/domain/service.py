@@ -54,9 +54,7 @@ class PaymentStateSinkPort(Protocol):
 
     def mark_sent_to_biller(self, payment_ref: str) -> None: ...
 
-    def mark_completed(
-        self, payment_ref: str, biller_tx_id: str | None = None
-    ) -> None: ...
+    def mark_completed(self, payment_ref: str, biller_tx_id: str | None = None) -> None: ...
 
     def mark_failed_and_refunded(self, payment_ref: str, reason: str) -> None: ...
 
@@ -89,16 +87,12 @@ class InMemoryPaymentStateSink:
         rec = self.records[payment_ref]
         rec.state = "SentToBiller"
 
-    def mark_completed(
-        self, payment_ref: str, biller_tx_id: str | None = None
-    ) -> None:
+    def mark_completed(self, payment_ref: str, biller_tx_id: str | None = None) -> None:
         rec = self.records[payment_ref]
         rec.state = "Completed"
         rec.biller_tx_id = biller_tx_id or rec.biller_tx_id
         rec.waiting_for_reconciliation = False
-        self.notifications_sent.append(
-            {"payment_ref": payment_ref, "type": "COMPLETED"}
-        )
+        self.notifications_sent.append({"payment_ref": payment_ref, "type": "COMPLETED"})
 
     def mark_failed_and_refunded(self, payment_ref: str, reason: str) -> None:
         rec = self.records[payment_ref]
@@ -192,9 +186,7 @@ class BillerIntegrationService:
 
     def _get_adapter(self, biller_code: str):
         normalized_code = biller_code.strip().upper()
-        adapter_key = self.config.biller_adapter_map.get(
-            normalized_code, normalized_code.lower()
-        )
+        adapter_key = self.config.biller_adapter_map.get(normalized_code, normalized_code.lower())
         kwargs = {
             "timeout": self.config.biller_timeout_seconds,
             **self.adapter_kwargs.get(normalized_code, {}),
@@ -210,9 +202,7 @@ class BillerIntegrationService:
         adapter = self._get_adapter(biller_code)
         return adapter.inquire(account_identifier, service_type=service_type)
 
-    def dispatch_payment(
-        self, request: BillerPaymentRequest
-    ) -> BillerDispatchResponse:
+    def dispatch_payment(self, request: BillerPaymentRequest) -> BillerDispatchResponse:
         """Send held payment to biller with 10s timeout protection (Hard Case #2)."""
         self.sink.mark_sent_to_biller(request.payment_ref)
         adapter = self._get_adapter(request.biller_code)
@@ -348,9 +338,7 @@ class BillerIntegrationService:
     ) -> CallbackHandlingResult:
         """Process asynchronous TopUpNet webhook with secret check and deduplication."""
         expected_secret = self.config.topupnet_callback_secret
-        if not provided_secret or not hmac.compare_digest(
-            provided_secret, expected_secret
-        ):
+        if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
             logger.warning(
                 "Rejected TopUpNet callback with invalid secret for ref=%s",
                 payload.payment_ref,
@@ -363,9 +351,7 @@ class BillerIntegrationService:
                 "Received TopUpNet callback for unknown payment_ref=%s",
                 payload.payment_ref,
             )
-            raise UnknownPaymentReferenceError(
-                f"Unknown payment_ref: {payload.payment_ref}"
-            )
+            raise UnknownPaymentReferenceError(f"Unknown payment_ref: {payload.payment_ref}")
 
         normalized_status = payload.status.strip().lower()
 
@@ -393,9 +379,7 @@ class BillerIntegrationService:
                 payload.payment_ref,
                 details,
             )
-            self.sink.flag_discrepancy(
-                payload.payment_ref, "CRITICAL_DISCREPANCY", details
-            )
+            self.sink.flag_discrepancy(payload.payment_ref, "CRITICAL_DISCREPANCY", details)
             return CallbackHandlingResult(
                 payment_ref=payload.payment_ref,
                 action="CONFLICT_FLAGGED",

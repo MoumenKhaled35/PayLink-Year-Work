@@ -41,9 +41,7 @@ class ElectroCoAdapter:
     @staticmethod
     def pounds_to_piasters(amount_egp: Decimal) -> int:
         """Convert exact EGP Decimal to integer piasters without floating-point."""
-        piasters = (amount_egp * Decimal("100")).quantize(
-            Decimal("1"), rounding=ROUND_HALF_UP
-        )
+        piasters = (amount_egp * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         return int(piasters)
 
     @staticmethod
@@ -135,9 +133,7 @@ class ElectroCoAdapter:
             )
         return self._map_response(payment_ref, data)
 
-    def _map_response(
-        self, payment_ref: str, data: dict[str, Any]
-    ) -> BillerPaymentResult:
+    def _map_response(self, payment_ref: str, data: dict[str, Any]) -> BillerPaymentResult:
         result_status = data.get("result")
         if result_status == "CONFIRMED":
             return BillerPaymentResult(
