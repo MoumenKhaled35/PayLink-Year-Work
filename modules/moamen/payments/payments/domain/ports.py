@@ -82,15 +82,19 @@ class SchedulerPort(Protocol):
 
 class PaymentRepositoryPort(Protocol):
     def create_if_absent(self, payment: Payment) -> tuple[Payment, bool]:
-"""Atomically returns (payment, created).
+        """Atomically returns (payment, created).
 
-Raises IdempotencyConflict when the same key has different content.
-"""
+        Raises IdempotencyConflict when the same key has different content.
+        """
+        ...
+
     def locked(self, reference: str) -> AbstractContextManager:
-"""Yield the Payment under an exclusive lock.
+        """Yield the Payment under an exclusive lock.
 
-Changes are saved when the context exits.
-"""
+        Changes are saved when the context exits.
+        """
+        ...
+
     def get(self, reference: str) -> Payment: ...
 
 
