@@ -3,6 +3,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from decimal import Decimal
 from typing import Any
+import hmac
+import hashlib
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request, Response
@@ -337,4 +339,114 @@ async def topupnet_query_status(payment_ref: str) -> dict[str, Any]:
     record = MOCK_TRANSACTIONS.get(payment_ref)
     if not record:
         return {"status": "NOT_FOUND", "payment_ref": payment_ref}
+    return record
+
+
+
+# ---------------------------------------------------------------------------
+# 1b. ElectroCo API v2 (Change Request: new field names, piasters, HMAC-SHA256)
+# ---------------------------------------------------------------------------
+
+ELECTROCO_V2_SECRET = "electroco-v2-secret"
+
+
+class ElectroCoV2PayPayload(BaseModel):
+    transaction_reference: str
+    meter_id: str
+    amount_piasters: int
+
+
+def _verify_electroco_v2_sig(message: str, signature: str | None) -> None:
+    if not signature:
+        raise HTTPException(status_code=401, detail="INVALID_SIGNATURE")
+    expected = hmac.new(
+        ELECTROCO_V2_SECRET.encode("utf-8"),
+        message.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=401, detail="INVALID_SIGNATURE")
+
+
+@mock_app.get("/mock/electroco/v2/bills/{meter_id}")
+async def electroco_v2_inquiry(
+    meter_id: str,
+    x_signature: str | None = Header(default=None),
+    x_simulate_delay: float = Header(default=0.0),
+) -> dict[str, Any]:
+    _verify_electroco_v2_sig(f"GET:/mock/electroco/v2/bills/{meter_id}", x_signature)
+    if x_simulate_delay > 0:
+        await asyncio.sleep(x_simulate_delay)
+
+    bill = MOCK_BILLS.get(meter_id)
+    if not bill or bill["biller"] != "ELECTROCO":
+        raise HTTPException(status_code=404, detail="METER_NOT_FOUND")
+
+    piasters = int(Decimal(bill["amount"]) * Decimal("100"))
+    return {
+        "meter_id": meter_id,
+        "total_due_piasters": piasters,
+        "subscriber_full_name": bill["customer_name"],
+        "due_date": bill["due_date"],
+    }
+
+
+@mock_app.post("/mock/electroco/v2/payments")
+async def electroco_v2_pay(
+    request: Request,
+    payload: ElectroCoV2PayPayload,
+    x_signature: str | None = Header(default=None),
+    x_simulate_delay: float = Header(default=0.0),
+    x_simulate_fail: str | None = Header(default=None),
+) -> dict[str, Any]:
+    raw_body = (await request.body()).decode("utf-8")
+    _verify_electroco_v2_sig(raw_body, x_signature)
+
+    if x_simulate_delay > 0:
+        await asyncio.sleep(x_simulate_delay)
+
+    if payload.amount_piasters <= 0:
+        return {
+            "result": "REFUSED",
+            "transaction_reference": payload.transaction_reference,
+            "rejection_code": "INVALID_AMOUNT",
+        }
+
+    if x_simulate_fail:
+        record = {
+            "result": "REFUSED",
+            "transaction_reference": payload.transaction_reference,
+            "rejection_code": x_simulate_fail,
+        }
+        MOCK_TRANSACTIONS[payload.transaction_reference] = record
+        return record
+
+    if payload.transaction_reference in MOCK_TRANSACTIONS:
+        return MOCK_TRANSACTIONS[payload.transaction_reference]
+
+    provider_tx_id = f"ELC-V2-{uuid.uuid4().hex[:8].upper()}"
+    record = {
+        "result": "CONFIRMED",
+        "transaction_reference": payload.transaction_reference,
+        "provider_tx_id": provider_tx_id,
+        "amount_piasters": payload.amount_piasters,
+    }
+    MOCK_TRANSACTIONS[payload.transaction_reference] = record
+    return record
+
+
+@mock_app.get("/mock/electroco/v2/payments/{transaction_reference}")
+async def electroco_v2_query_status(
+    transaction_reference: str,
+    x_signature: str | None = Header(default=None),
+) -> dict[str, Any]:
+    _verify_electroco_v2_sig(
+        f"GET:/mock/electroco/v2/payments/{transaction_reference}", x_signature
+    )
+    record = MOCK_TRANSACTIONS.get(transaction_reference)
+    if not record:
+        return {
+            "result": "NOT_FOUND",
+            "transaction_reference": transaction_reference,
+        }
     return record
