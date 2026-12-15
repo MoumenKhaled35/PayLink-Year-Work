@@ -1,4 +1,4 @@
-"""In-memory implementations of the ports: used by unit tests and to run before teammates' modules exist."""
+"""In-memory port implementations for unit tests and standalone execution."""
 import threading
 from contextlib import contextmanager
 from decimal import Decimal
