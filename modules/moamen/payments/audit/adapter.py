@@ -1,4 +1,5 @@
 """AuditPort implementation backed by SQLAlchemy and PostgreSQL."""
+
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID
@@ -7,6 +8,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 from .models import AuditBase, AuditLogRow
+
 
 class SQLAlchemyAuditAdapter:
     """Persists AuditPort records; PostgreSQL trigger also protects rows outside the ORM."""
@@ -51,6 +53,7 @@ class SQLAlchemyAuditAdapter:
         FOR EACH ROW EXECUTE FUNCTION paylink_forbid_audit_change()"""
         with self.engine.begin() as connection:
             connection.execute(text(function_sql))
-            connection.execute(text("DROP TRIGGER IF EXISTS payment_audit_logs_immutable ON payment_audit_logs"))
+            connection.execute(
+                text("DROP TRIGGER IF EXISTS payment_audit_logs_immutable ON payment_audit_logs")
+            )
             connection.execute(text(trigger_sql))
-

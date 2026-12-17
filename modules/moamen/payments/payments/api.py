@@ -1,4 +1,5 @@
 """FastAPI routes for Payment Processing."""
+
 from decimal import Decimal, InvalidOperation
 from uuid import UUID
 
@@ -6,7 +7,9 @@ from fastapi import APIRouter, Header, HTTPException
 
 from modules.moamen.payments.payments.container import payment_service
 from modules.moamen.payments.payments.domain.ports import (
-    IdempotencyConflict, PayRequest, ValidationError,
+    IdempotencyConflict,
+    PayRequest,
+    ValidationError,
 )
 
 router = APIRouter(prefix="/api", tags=["Payments"])

@@ -1,4 +1,5 @@
 """Hard case 1 (US-10 / FR-10): same payment sent twice => one payment, one charge."""
+
 import threading
 import unittest
 from decimal import Decimal
@@ -54,7 +55,9 @@ class IdempotencyTest(unittest.TestCase):
         [t.join() for t in threads]
         self.assertEqual(len(set(results)), 1)
         self.assertEqual((c.repo.count(), c.biller.pay_calls), (1, 1))
-        self.assertEqual(c.wallet.available[c.customer], Decimal("1000.00") - Decimal("352.50") + Decimal("0"))  # held then captured
+        self.assertEqual(
+            c.wallet.available[c.customer], Decimal("1000.00") - Decimal("352.50") + Decimal("0")
+        )  # held then captured
         self.assertGreaterEqual(c.wallet.available[c.customer], 0)
 
 

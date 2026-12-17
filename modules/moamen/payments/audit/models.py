@@ -1,12 +1,12 @@
-"""SQLAlchemy audit model and ORM-level append-only guards."""
-"""Append-only SQLAlchemy adapter for the Payment Processing audit port."""
+"""Append-only SQLAlchemy audit model and ORM-level immutability guards."""
+
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Numeric, String, Text, Uuid, create_engine, event
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy import DateTime, Numeric, String, Text, Uuid, event
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
 class ImmutableError(Exception):
@@ -42,4 +42,3 @@ def _prevent_update(mapper, connection, target):
 @event.listens_for(AuditLogRow, "before_delete")
 def _prevent_delete(mapper, connection, target):
     raise ImmutableError("payment_audit_logs are immutable")
-

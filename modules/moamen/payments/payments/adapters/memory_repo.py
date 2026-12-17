@@ -1,4 +1,5 @@
 """Thread-safe in-memory repository adapter for local API execution and tests."""
+
 from modules.moamen.payments.payments.adapters.fakes import InMemoryRepo
 
 

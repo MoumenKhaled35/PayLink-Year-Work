@@ -5,6 +5,10 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["app", "modules", "broker", "notifications", "reconciliation"]
+
 [tool.pytest.ini_options]
-pythonpath = ["."]
-testpaths = ["tests"]
+pythonpath = [".", "modules/ahmed"]
+testpaths = ["tests", "modules"]
+addopts = "--import-mode=importlib"

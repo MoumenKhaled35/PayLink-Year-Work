@@ -1,8 +1,8 @@
 """Adapter from the reconciliation port to Moamen's PaymentService (the only file in this module
-that knows his classes). Works with the Django repository and with the in-memory test repository."""
+that knows his classes). Works with SQLAlchemy and in-memory repositories."""
 from typing import Callable, Iterable, Optional
 
-from payments.domain.ports import BillerResult, BillerStatus
+from modules.moamen.payments.payments.domain.ports import BillerResult, BillerStatus
 from reconciliation.domain.ports import PaymentSnapshot
 
 

@@ -62,15 +62,19 @@ class NotificationsWorkerEndToEndTest(unittest.TestCase):
             import json
             contacts = os.path.join(d, "contacts.json")
             customer = "11111111-1111-1111-1111-111111111111"
-            json.dump({customer: {"phone": "+201000000001", "locale": "ar"}}, open(contacts, "w"))
+            with open(contacts, "w", encoding="utf-8") as fh:
+                json.dump({customer: {"phone": "+201000000001", "locale": "ar"}}, fh)
             env = {"DATABASE_URL": f"sqlite:///{d}/n.db", "CONTACTS_FILE": contacts,
                    "HEARTBEAT_FILE": os.path.join(d, "beat")}
             worker, service = build_notifications_worker(env, client)
-            RedisStreamsPublisher(client).publish(PAYMENT_COMPLETED, {
-                "reference": "PAY-2026-X", "customer_id": customer, "state": "Completed",
-                "total": "352.50", "reason": ""})
-            worker.run_once()
-            stored = service.repo.by_reference("PAY-2026-X")
-            self.assertEqual([(n.channel.value, n.status.value) for n in stored],
-                             [("sms", "delivered")])          # log gateway, phone only
-            self.assertTrue(is_healthy(env["HEARTBEAT_FILE"], 5))
+            try:
+                RedisStreamsPublisher(client).publish(PAYMENT_COMPLETED, {
+                    "reference": "PAY-2026-X", "customer_id": customer, "state": "Completed",
+                    "total": "352.50", "reason": ""})
+                worker.run_once()
+                stored = service.repo.by_reference("PAY-2026-X")
+                self.assertEqual([(n.channel.value, n.status.value) for n in stored],
+                                 [("sms", "delivered")])      # log gateway, phone only
+                self.assertTrue(is_healthy(env["HEARTBEAT_FILE"], 5))
+            finally:
+                service.repo.engine.dispose()

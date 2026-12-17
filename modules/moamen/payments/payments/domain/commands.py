@@ -1,5 +1,6 @@
 """Command pattern: each unit of work (send to biller, re-query) is an object that can be
 executed now, or scheduled for later and retried by a worker (Celery, thread, test scheduler)."""
+
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 

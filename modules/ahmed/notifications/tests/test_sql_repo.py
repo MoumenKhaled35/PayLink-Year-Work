@@ -76,14 +76,36 @@ class UndeliveredSurvivesRestartTest(unittest.TestCase):
             url = f"sqlite:///{os.path.join(d, 'n.db')}"
             c = build(sms_down=True)
             senders = {n.channel: n for n in (c.sms, c.push, c.email)}
-            first = NotificationService(SqlNotificationRepository(create_engine(url)), senders,
-                                        c.contacts, FAST_RETRIES, clock=c.clock.now)
-            first.handle_event(event(c))
-            # worker process restarts: new engine, new service, same database
-            second = NotificationService(SqlNotificationRepository(create_engine(url)),
-                                         first.senders, c.contacts, FAST_RETRIES, clock=c.clock.now)
-            for _ in range(10):
-                c.clock.advance(60)
-                second.retry_due()
-            sms = [n for n in second.repo.by_reference("PAY-2026-AAAA") if n.channel.value == "sms"]
-            self.assertEqual([(n.status, n.retry_count) for n in sms], [(Status.UNDELIVERED, 3)])
+            e1 = create_engine(url)
+            e2 = create_engine(url)
+            try:
+                first = NotificationService(
+                    SqlNotificationRepository(e1),
+                    senders,
+                    c.contacts,
+                    FAST_RETRIES,
+                    clock=c.clock.now,
+                )
+                first.handle_event(event(c))
+                # worker process restarts: new engine, new service, same database
+                second = NotificationService(
+                    SqlNotificationRepository(e2),
+                    first.senders,
+                    c.contacts,
+                    FAST_RETRIES,
+                    clock=c.clock.now,
+                )
+                for _ in range(10):
+                    c.clock.advance(60)
+                    second.retry_due()
+                sms = [
+                    n for n in second.repo.by_reference("PAY-2026-AAAA")
+                    if n.channel.value == "sms"
+                ]
+                self.assertEqual(
+                    [(n.status, n.retry_count) for n in sms],
+                    [(Status.UNDELIVERED, 3)],
+                )
+            finally:
+                e2.dispose()
+                e1.dispose()

@@ -2,12 +2,26 @@ import itertools
 import unittest
 
 from modules.moamen.payments.payments.domain.entities import Payment
-from modules.moamen.payments.payments.domain.states import (FINAL_STATES, STATES, Event, InvalidTransition, PaymentState as S,
-                                    can_transition)
+from modules.moamen.payments.payments.domain.states import (
+    FINAL_STATES,
+    STATES,
+    Event,
+    InvalidTransition,
+    can_transition,
+)
+from modules.moamen.payments.payments.domain.states import PaymentState as S
 
-ALLOWED = {(S.INITIATED, S.FUNDS_HELD), (S.INITIATED, S.REJECTED), (S.FUNDS_HELD, S.SENT_TO_BILLER),
-           (S.SENT_TO_BILLER, S.COMPLETED), (S.SENT_TO_BILLER, S.FAILED), (S.SENT_TO_BILLER, S.UNKNOWN),
-           (S.UNKNOWN, S.COMPLETED), (S.UNKNOWN, S.FAILED), (S.FAILED, S.REFUNDED)}
+ALLOWED = {
+    (S.INITIATED, S.FUNDS_HELD),
+    (S.INITIATED, S.REJECTED),
+    (S.FUNDS_HELD, S.SENT_TO_BILLER),
+    (S.SENT_TO_BILLER, S.COMPLETED),
+    (S.SENT_TO_BILLER, S.FAILED),
+    (S.SENT_TO_BILLER, S.UNKNOWN),
+    (S.UNKNOWN, S.COMPLETED),
+    (S.UNKNOWN, S.FAILED),
+    (S.FAILED, S.REFUNDED),
+}
 
 
 class StateMachineTest(unittest.TestCase):
@@ -34,13 +48,17 @@ class StateMachineTest(unittest.TestCase):
     def test_apply_records_history(self):
         p = _payment(S.INITIATED)
         entry = p.apply(Event.CHECKS_PASSED, "ok")
-        self.assertEqual((entry.old_state, entry.new_state, entry.event), (S.INITIATED, S.FUNDS_HELD, "checks_passed"))
+        self.assertEqual(
+            (entry.old_state, entry.new_state, entry.event),
+            (S.INITIATED, S.FUNDS_HELD, "checks_passed"),
+        )
         self.assertEqual(len(p.history), 1)
 
 
 def _payment(state):
     from decimal import Decimal
     from uuid import uuid4
+
     return Payment("PAY-X", uuid4(), "svc", "acc", Decimal("10"), "k", "fp", state=state)
 
 
