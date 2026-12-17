@@ -268,6 +268,16 @@ def build_runtime(
     sched = scheduler if scheduler is not None else RecordingScheduler()
 
     sink = PaymentServiceSinkAdapter()
+    if adapter_kwargs is None and cfg_env.get("MOCK_BILLERS_URL"):
+        mock_url = cfg_env["MOCK_BILLERS_URL"].rstrip("/")
+        callback_url = cfg_env.get(
+            "TOPUPNET_CALLBACK_URL", "http://api:8000/callbacks/topupnet"
+        )
+        adapter_kwargs = {
+            "ELECTROCO": {"base_url": mock_url},
+            "AQUACO": {"base_url": mock_url},
+            "TOPUPNET": {"base_url": mock_url, "callback_url": callback_url},
+        }
     biller_config = BillerIntegrationConfig(
         biller_timeout_seconds=float(cfg_env.get("BILLER_TIMEOUT_SECONDS", 10.0)),
         topupnet_callback_secret=cfg_env.get("TOPUPNET_CALLBACK_SECRET", "topupnet-secret-key"),
