@@ -102,13 +102,13 @@ services:
   mock-billers:
       build: .
       container_name: paylink-mock-billers
-      command: ["uvicorn", "modules.arwa.mock_servers.app:app", "--host", "0.0.0.0", "--port", "8001"]
+      command: ["uvicorn", "modules.arwa.mock_servers.app:mock_app", "--host", "0.0.0.0", "--port", "8001"]
       ports:
         - "8001:8001"
       environment:
         PYTHONPATH: /app
       healthcheck:
-        test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+        test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/docs')"]
         interval: 10s
         timeout: 5s
         retries: 3
