@@ -1,4 +1,4 @@
-name: PayLink Phase 1 CI
+name: PayLink CI
 
 on:
   push:
@@ -17,6 +17,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
@@ -26,8 +27,8 @@ jobs:
       - name: Lint with Ruff
         run: ruff check .
 
-      - name: Run Unit Tests
-        run: pytest -v
+      - name: Run Tests with Coverage Gate (>=70%)
+        run: pytest --cov=app --cov=modules --cov-fail-under=70 -v
 
       - name: Build Docker image
-        run: docker build -t paylink-api:phase1 .
+        run: docker build -t paylink-api:latest .
