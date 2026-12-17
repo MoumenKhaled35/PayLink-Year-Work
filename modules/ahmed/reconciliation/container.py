@@ -14,16 +14,22 @@ from reconciliation.domain.service import ReconciliationConfig, ReconciliationSe
 
 
 def sqlalchemy_gateway(service=None) -> PaymentServiceAdapter:
-    """Real adapter over Moamen's PaymentService + SQLAlchemy/PostgreSQL."""
+    """Real adapter over the wired PaymentService (real wallet + events + SQLAlchemy DB)."""
     from sqlalchemy import select
 
     from modules.moamen.payments.payments.adapters.sqlalchemy_repo import (
         PaymentRow,
         SQLAlchemyPaymentRepository,
     )
-    from modules.moamen.payments.payments.container import payment_service
+    from modules.moamen.payments.payments.container import set_payment_service
 
-    svc = service or payment_service()
+    if service is None:
+        from app.integration import build_runtime
+
+        service = build_runtime().payments
+        set_payment_service(service)
+
+    svc = service
     repo = svc.repo
 
     def unknown_refs(biller: str) -> list[str]:

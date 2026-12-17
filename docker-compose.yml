@@ -8,10 +8,23 @@ services:
       POSTGRES_DB: paylink_db
     ports:
       - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U paylink -d paylink_db"]
       interval: 5s
       timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: paylink-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
       retries: 5
 
   api:
@@ -21,11 +34,72 @@ services:
       - "8000:8000"
     environment:
       DATABASE_URL: postgresql://paylink:paylink_dev_password@db:5432/paylink_db
+      REDIS_URL: redis://redis:6379/0
+      TOPUPNET_CALLBACK_SECRET: ${TOPUPNET_CALLBACK_SECRET:-topupnet-secret-key}
+      PYTHONPATH: /app:/app/modules/ahmed
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')",
+        ]
       interval: 10s
       timeout: 5s
       retries: 3
+
+  notifications-worker:
+    build: .
+    container_name: paylink-notifications-worker
+    command: ["python", "-m", "broker.worker", "notifications"]
+    environment:
+      DATABASE_URL: postgresql://paylink:paylink_dev_password@db:5432/paylink_db
+      REDIS_URL: redis://redis:6379/0
+      CONTACTS_FILE: /app/deploy/contacts.example.json
+      HEARTBEAT_FILE: /tmp/worker.heartbeat
+      PYTHONPATH: /app:/app/modules/ahmed
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "broker.worker", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  reconciliation-worker:
+    build: .
+    container_name: paylink-reconciliation-worker
+    command: ["python", "-m", "broker.worker", "reconciliation"]
+    environment:
+      DATABASE_URL: postgresql://paylink:paylink_dev_password@db:5432/paylink_db
+      REDIS_URL: redis://redis:6379/0
+      SETTLEMENT_INBOX: /data/settlement-inbox
+      REPORTS_DIR: /data/reports
+      HEARTBEAT_FILE: /tmp/worker.heartbeat
+      PYTHONPATH: /app:/app/modules/ahmed
+    volumes:
+      - ./deploy/settlement-inbox:/data/settlement-inbox
+      - reports_data:/data/reports
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-m", "broker.worker", "--healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+volumes:
+  postgres_data:
+  reports_data:

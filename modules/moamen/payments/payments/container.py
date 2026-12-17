@@ -45,3 +45,9 @@ def payment_service() -> PaymentService:
     if _service is None:
         _service = build_payment_service()
     return _service
+
+
+def set_payment_service(service: PaymentService | None) -> None:
+    """Install the integrated PaymentService (used by app/integration.py and tests)."""
+    global _service
+    _service = service
