@@ -1,7 +1,7 @@
 from datetime import date, timedelta
 from decimal import Decimal
 
-from payments.adapters.fakes import (
+from modules.moamen.payments.payments.adapters.fakes import (
     FakeAudit,
     FakeBiller,
     FakeEvents,
@@ -11,9 +11,9 @@ from payments.adapters.fakes import (
     FakeWallet,
     InMemoryRepo,
 )
-from payments.domain.ports import PayRequest
-from payments.domain.service import PaymentService
-from payments.domain.states import PaymentState as S
+from modules.moamen.payments.payments.domain.ports import PayRequest
+from modules.moamen.payments.payments.domain.service import PaymentService
+from modules.moamen.payments.payments.domain.states import PaymentState as S
 from reconciliation.adapters.fakes import RecordingAlerts
 from reconciliation.adapters.payments_adapter import PaymentServiceAdapter
 from reconciliation.domain.models import SettlementFile, SettlementLine, SettlementStatus

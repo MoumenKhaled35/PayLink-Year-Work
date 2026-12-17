@@ -1,7 +1,7 @@
 import unittest
 from decimal import Decimal
 
-from payments.domain.states import PaymentState as S
+from modules.moamen.payments.payments.domain.states import PaymentState as S
 from reconciliation.domain.models import DiscrepancyKind as K
 from reconciliation.tests.helpers import BILLER, YESTERDAY, Env, line, settlement
 

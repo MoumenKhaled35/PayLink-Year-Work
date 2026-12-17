@@ -7,7 +7,7 @@ import fakeredis
 from broker.in_process import InProcessEventBus
 from broker.publisher import ResilientPublisher, build_publisher
 from broker.redis_streams import STREAM, RedisStreamsPublisher, redis_client
-from payments.adapters.fakes import (
+from modules.moamen.payments.payments.adapters.fakes import (
     FakeAudit,
     FakeBiller,
     FakeFees,
@@ -16,9 +16,9 @@ from payments.adapters.fakes import (
     FakeWallet,
     InMemoryRepo,
 )
-from payments.domain.ports import PayRequest
-from payments.domain.service import PaymentService
-from payments.domain.states import PaymentState as S
+from modules.moamen.payments.payments.domain.ports import PayRequest
+from modules.moamen.payments.payments.domain.service import PaymentService
+from modules.moamen.payments.payments.domain.states import PaymentState as S
 
 
 class Flaky:

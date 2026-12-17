@@ -6,7 +6,7 @@ from pathlib import Path
 
 from broker.events import CRITICAL_DISCREPANCY, SETTLEMENT_FILE_RECEIVED, Event
 from broker.in_process import InProcessEventBus
-from payments.domain.states import PaymentState as S
+from modules.moamen.payments.payments.domain.states import PaymentState as S
 from reconciliation.adapters.alerts import CompositeAlertSink, EventAlertSink, LogAlertSink
 from reconciliation.adapters.report_store import FileReportStore
 from reconciliation.consumer import SettlementFileHandler, SettlementInbox, handlers_for

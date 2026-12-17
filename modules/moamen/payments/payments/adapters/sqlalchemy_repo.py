@@ -1,9 +1,19 @@
 """SQLAlchemy/PostgreSQL repository adapter; domain entities remain framework-independent."""
+
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, Integer, Numeric, String, UniqueConstraint, create_engine, select
+from sqlalchemy import (
+    DateTime,
+    ForeignKey,
+    Integer,
+    Numeric,
+    String,
+    UniqueConstraint,
+    create_engine,
+    select,
+)
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship, sessionmaker
 
@@ -84,7 +94,10 @@ class SQLAlchemyPaymentRepository:
         payment.history = [
             HistoryEntry(
                 PaymentState(item.old_state) if item.old_state else None,
-                PaymentState(item.new_state), item.event, item.reason, item.created_at
+                PaymentState(item.new_state),
+                item.event,
+                item.reason,
+                item.created_at,
             )
             for item in row.history
         ]
@@ -111,18 +124,24 @@ class SQLAlchemyPaymentRepository:
                     history=[
                         PaymentHistoryRow(
                             old_state=h.old_state.value if h.old_state else None,
-                            new_state=h.new_state.value, event=h.event, reason=h.reason, created_at=h.at
-                        ) for h in payment.history
+                            new_state=h.new_state.value,
+                            event=h.event,
+                            reason=h.reason,
+                            created_at=h.at,
+                        )
+                        for h in payment.history
                     ],
                 )
                 session.add(row)
             return payment, True
         except IntegrityError:
             with self.sessions() as session:
-                row = session.scalar(select(PaymentRow).where(
-                    PaymentRow.customer_id == str(payment.customer_id),
-                    PaymentRow.idempotency_key == payment.idempotency_key,
-                ))
+                row = session.scalar(
+                    select(PaymentRow).where(
+                        PaymentRow.customer_id == str(payment.customer_id),
+                        PaymentRow.idempotency_key == payment.idempotency_key,
+                    )
+                )
                 if row is None:
                     raise
                 existing = self._to_entity(row)
@@ -145,14 +164,16 @@ class SQLAlchemyPaymentRepository:
             row.state = payment.state.value
             row.failure_reason = payment.failure_reason
             row.retry_count = payment.retry_count
-            for entry in payment.history[getattr(payment, "_persisted", 0):]:
-                row.history.append(PaymentHistoryRow(
-                    old_state=entry.old_state.value if entry.old_state else None,
-                    new_state=entry.new_state.value,
-                    event=entry.event,
-                    reason=entry.reason,
-                    created_at=entry.at,
-                ))
+            for entry in payment.history[getattr(payment, "_persisted", 0) :]:
+                row.history.append(
+                    PaymentHistoryRow(
+                        old_state=entry.old_state.value if entry.old_state else None,
+                        new_state=entry.new_state.value,
+                        event=entry.event,
+                        reason=entry.reason,
+                        created_at=entry.at,
+                    )
+                )
 
     def get(self, reference: str) -> Payment:
         with self.sessions() as session:

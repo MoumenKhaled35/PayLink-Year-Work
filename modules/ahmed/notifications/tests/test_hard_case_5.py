@@ -7,10 +7,7 @@ from decimal import Decimal
 
 from broker.events import PAYMENT_COMPLETED, PAYMENT_FAILED, PAYMENT_PENDING
 from broker.in_process import InProcessEventBus
-from notifications.consumer import subscribe_notifications
-from notifications.domain.models import Channel, Status
-from notifications.tests.helpers import build
-from payments.adapters.fakes import (
+from modules.moamen.payments.payments.adapters.fakes import (
     FakeAudit,
     FakeBiller,
     FakeFees,
@@ -19,9 +16,12 @@ from payments.adapters.fakes import (
     FakeWallet,
     InMemoryRepo,
 )
-from payments.domain.ports import PayRequest
-from payments.domain.service import PaymentService
-from payments.domain.states import PaymentState as S
+from modules.moamen.payments.payments.domain.ports import PayRequest
+from modules.moamen.payments.payments.domain.service import PaymentService
+from modules.moamen.payments.payments.domain.states import PaymentState as S
+from notifications.consumer import subscribe_notifications
+from notifications.domain.models import Channel, Status
+from notifications.tests.helpers import build
 
 
 def payment_system(sms_down, biller_answers=("approve",)):

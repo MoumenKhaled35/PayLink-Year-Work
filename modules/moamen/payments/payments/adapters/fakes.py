@@ -1,10 +1,16 @@
 """In-memory port implementations for unit tests and standalone execution."""
+
 import threading
 from contextlib import contextmanager
 from decimal import Decimal
-from uuid import UUID
 
-from modules.moamen.payments.payments.domain.ports import BillerResult, BillerStatus, BillerTimeout, IdempotencyConflict, InsufficientFunds
+from modules.moamen.payments.payments.domain.ports import (
+    BillerResult,
+    BillerStatus,
+    BillerTimeout,
+    IdempotencyConflict,
+    InsufficientFunds,
+)
 
 
 class InMemoryRepo:
@@ -63,8 +69,14 @@ class FakeWallet:
 
 class FakeBiller:
     """Script answers: 'approve', 'refuse:<reason>', 'timeout', 'async'. The last one repeats."""
+
     def __init__(self, wallet=None, *answers):
-        self.answers, self.pay_calls, self.query_calls, self.wallet = list(answers) or ["approve"], 0, 0, wallet
+        self.answers, self.pay_calls, self.query_calls, self.wallet = (
+            list(answers) or ["approve"],
+            0,
+            0,
+            wallet,
+        )
         self.held_at_call_time = []
 
     def _next(self):

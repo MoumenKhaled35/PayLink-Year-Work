@@ -67,6 +67,7 @@ def _to_entity(r: NotificationRow) -> Notification:
 
 class SqlNotificationRepository:
     def __init__(self, engine):
+        self.engine = engine
         Base.metadata.create_all(engine)     # TODO: Alembic migration when the schema stabilises
         self._sessions = sessionmaker(engine, expire_on_commit=False)
 

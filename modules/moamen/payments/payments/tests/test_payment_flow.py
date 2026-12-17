@@ -11,8 +11,11 @@ class PaymentFlowTest(unittest.TestCase):
     def test_happy_path_holds_before_calling_biller_and_completes(self):
         c = build()
         p = c.service.pay(request(c.customer))
-        self.assertEqual((p.state, p.service_fee, p.total_amount), (S.COMPLETED, Decimal("2.50"), Decimal("352.50")))
-        self.assertEqual(c.biller.held_at_call_time, [True])          # hold existed when biller was called
+        self.assertEqual(
+            (p.state, p.service_fee, p.total_amount),
+            (S.COMPLETED, Decimal("2.50"), Decimal("352.50")),
+        )
+        self.assertEqual(c.biller.held_at_call_time, [True])  # hold existed when biller was called
         self.assertEqual([x[0] for x in c.wallet.calls], ["hold", "capture"])
         self.assertEqual(c.wallet.available[c.customer], Decimal("647.50"))
 
@@ -44,7 +47,7 @@ class PaymentFlowTest(unittest.TestCase):
         c.scheduler.scheduled[-1][0].execute()
         self.assertEqual([d for _, d in c.scheduler.scheduled], [60, 300, 900])
         self.assertEqual(c.biller.query_calls, 3)
-        self.assertEqual(p.state, S.UNKNOWN)                           # never auto-refunded
+        self.assertEqual(p.state, S.UNKNOWN)  # never auto-refunded
         self.assertIn(p.reference, c.wallet.held)
         self.assertEqual(c.audit.records[-1][0], "AWAITING_RECONCILIATION")
 
@@ -57,14 +60,18 @@ class PaymentFlowTest(unittest.TestCase):
     def test_insufficient_funds_is_rejected_and_biller_never_called(self):
         c = build(balance="100.00")
         p = c.service.pay(request(c.customer))
-        self.assertEqual((p.state, p.failure_reason, c.biller.pay_calls), (S.REJECTED, "insufficient funds", 0))
+        self.assertEqual(
+            (p.state, p.failure_reason, c.biller.pay_calls), (S.REJECTED, "insufficient funds", 0)
+        )
 
     def test_fraud_rejection_holds_nothing(self):
         c = build(fraud_reason="daily limit exceeded")
         p = c.service.pay(request(c.customer))
         self.assertEqual((p.state, c.wallet.held, c.biller.pay_calls), (S.REJECTED, {}, 0))
 
-    def test_async_biller_stays_sent_then_duplicate_callback_is_ignored(self):  # hard case 6 (state side)
+    def test_async_biller_stays_sent_then_duplicate_callback_is_ignored(
+        self,
+    ):  # hard case 6 (state side)
         c = build(biller_answers=("async",))
         p = c.service.pay(request(c.customer))
         self.assertEqual(p.state, S.SENT_TO_BILLER)
@@ -78,12 +85,15 @@ class PaymentFlowTest(unittest.TestCase):
     def test_late_refusal_after_completion_does_not_change_final_state(self):
         c = build()
         p = c.service.pay(request(c.customer))
-        c.service.apply_biller_result(p.reference, BillerResult(BillerStatus.REFUSED, "late"), "settlement")
+        c.service.apply_biller_result(
+            p.reference, BillerResult(BillerStatus.REFUSED, "late"), "settlement"
+        )
         self.assertEqual(p.state, S.COMPLETED)
 
     def test_agent_payment_charges_agent_wallet(self):  # decision A-9
         c = build()
         from uuid import uuid4
+
         agent = uuid4()
         c.wallet.available[agent] = Decimal("500.00")
         c.service.pay(request(c.customer, agent=agent))

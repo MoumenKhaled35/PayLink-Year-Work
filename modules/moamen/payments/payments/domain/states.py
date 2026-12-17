@@ -1,4 +1,5 @@
 """State pattern: each payment state knows which events it accepts (brief section 2.5)."""
+
 from enum import Enum
 
 
@@ -57,7 +58,11 @@ class FundsHeld(State):
 
 class SentToBiller(State):
     name = S.SENT_TO_BILLER
-    transitions = {E.BILLER_CONFIRMED: S.COMPLETED, E.BILLER_REFUSED: S.FAILED, E.TIMEOUT: S.UNKNOWN}
+    transitions = {
+        E.BILLER_CONFIRMED: S.COMPLETED,
+        E.BILLER_REFUSED: S.FAILED,
+        E.TIMEOUT: S.UNKNOWN,
+    }
 
 
 class Unknown(State):
@@ -83,7 +88,10 @@ class Refunded(State):
     name = S.REFUNDED
 
 
-STATES = {s.name: s() for s in (Initiated, FundsHeld, SentToBiller, Unknown, Failed, Completed, Rejected, Refunded)}
+STATES = {
+    s.name: s()
+    for s in (Initiated, FundsHeld, SentToBiller, Unknown, Failed, Completed, Rejected, Refunded)
+}
 FINAL_STATES = {name for name, s in STATES.items() if s.is_final}
 
 

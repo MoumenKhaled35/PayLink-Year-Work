@@ -47,7 +47,9 @@ class Payment:
         return f"PAY-{datetime.now(timezone.utc).year}-{uuid4().hex[:10].upper()}"
 
     def record_creation(self) -> None:
-        self.history.append(HistoryEntry(None, self.state, "created", "payment created", datetime.now(timezone.utc)))
+        self.history.append(
+            HistoryEntry(None, self.state, "created", "payment created", datetime.now(timezone.utc))
+        )
 
     def apply(self, event: Event, reason: str = "") -> HistoryEntry:
         """Move to the next state or raise InvalidTransition (state unchanged)."""

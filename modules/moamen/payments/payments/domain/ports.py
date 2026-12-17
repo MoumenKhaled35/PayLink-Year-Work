@@ -1,4 +1,5 @@
 """Ports for the hexagonal architecture and payment processing."""
+
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -49,7 +50,14 @@ class BillerResult:
 
 class WalletPort(Protocol):
     def hold(self, payer_id: UUID, amount: Decimal, reference: str) -> None: ...
-    def capture(self, payer_id: UUID, total: Decimal, fee: Decimal, reference: str, agent_id: Optional[UUID]) -> None: ...
+    def capture(
+        self,
+        payer_id: UUID,
+        total: Decimal,
+        fee: Decimal,
+        reference: str,
+        agent_id: Optional[UUID],
+    ) -> None: ...
     def release(self, payer_id: UUID, amount: Decimal, reference: str) -> None: ...
 
 
@@ -72,8 +80,15 @@ class EventBusPort(Protocol):
 
 
 class AuditPort(Protocol):
-    def record(self, actor_id: Optional[UUID], actor_role: str, action_type: str, entity_id: str,
-               amount: Optional[Decimal], reason: str) -> None: ...
+    def record(
+        self,
+        actor_id: Optional[UUID],
+        actor_role: str,
+        action_type: str,
+        entity_id: str,
+        amount: Optional[Decimal],
+        reason: str,
+    ) -> None: ...
 
 
 class SchedulerPort(Protocol):
@@ -82,15 +97,17 @@ class SchedulerPort(Protocol):
 
 class PaymentRepositoryPort(Protocol):
     def create_if_absent(self, payment: Payment) -> tuple[Payment, bool]:
-"""Atomically returns (payment, created).
+        """Atomically returns (payment, created).
 
-Raises IdempotencyConflict when the same key has different content.
-"""
+        Raises IdempotencyConflict when the same key has different content.
+        """
+
     def locked(self, reference: str) -> AbstractContextManager:
-"""Yield the Payment under an exclusive lock.
+        """Yield the Payment under an exclusive lock.
 
-Changes are saved when the context exits.
-"""
+        Changes are saved when the context exits.
+        """
+
     def get(self, reference: str) -> Payment: ...
 
 

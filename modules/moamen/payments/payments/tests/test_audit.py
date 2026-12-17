@@ -20,11 +20,14 @@ class AuditAdapterTest(unittest.TestCase):
         self.adapter = SQLAlchemyAuditAdapter(database_url)
 
     def tearDown(self):
+        self.adapter.engine.dispose()
         self.temp_dir.cleanup()
 
     def test_record_persists_audit_fields(self):
         actor_id = uuid4()
-        self.adapter.record(actor_id, "customer", "PAYMENT_COMPLETED", "PAY-1", Decimal("12.50"), "approved")
+        self.adapter.record(
+            actor_id, "customer", "PAYMENT_COMPLETED", "PAY-1", Decimal("12.50"), "approved"
+        )
 
         with self.adapter.sessions() as session:
             row = session.scalar(select(AuditLogRow))
