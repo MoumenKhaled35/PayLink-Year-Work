@@ -99,6 +99,19 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+  mock-billers:
+      build: .
+      container_name: paylink-mock-billers
+      command: ["uvicorn", "modules.arwa.mock_servers.app:app", "--host", "0.0.0.0", "--port", "8001"]
+      ports:
+        - "8001:8001"
+      environment:
+        PYTHONPATH: /app
+      healthcheck:
+        test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+        interval: 10s
+        timeout: 5s
+        retries: 3
 
 volumes:
   postgres_data:
